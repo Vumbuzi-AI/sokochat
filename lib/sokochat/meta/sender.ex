@@ -8,15 +8,17 @@ defmodule Sokochat.Meta.Sender do
   """
 
   alias Sokochat.Meta.Connection
+  alias Sokochat.Meta.SharedLine
 
   require Logger
 
   @doc """
-  Sends `reply_text` (plus optional `cta`) to `to` through the workspace's Meta
-  connection. Returns `{:ok, message_id}` for the last message sent, or
-  `{:error, reason}` on the first failure.
+  Sends `reply_text` (plus optional `cta`) to `to` through Meta credentials
+  (`Connection` or `SharedLine`). Returns `{:ok, message_id}` for the last
+  message sent, or `{:error, reason}` on the first failure.
   """
-  def send_reply(%Connection{} = connection, to, reply_text, cta \\ nil) do
+  def send_reply(connection, to, reply_text, cta \\ nil)
+      when is_struct(connection, Connection) or is_struct(connection, SharedLine) do
     reply_text = reply_text || ""
 
     cta
@@ -25,11 +27,43 @@ defmodule Sokochat.Meta.Sender do
   end
 
   @doc """
+  Marks an inbound WhatsApp message as read and shows the typing indicator.
+
+  Meta keeps the dots up for 25 seconds, or until the reply is sent. `message_id`
+  is the inbound `wamid`, not an id we generated.
+  """
+  def show_typing(connection, message_id)
+      when is_struct(connection, Connection) or is_struct(connection, SharedLine) do
+    message_id = message_id |> to_string() |> String.trim()
+
+    if message_id == "" do
+      {:error, :missing_message}
+    else
+      post(connection, %{
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: message_id,
+        typing_indicator: %{type: "text"}
+      })
+    end
+  end
+
+  @doc "Sends exactly one outbox part without transport retries or media fallbacks."
+  def send_outbox_message(connection, to, message),
+    do:
+      do_send(connection, to, message, false,
+        retry: false,
+        receive_timeout: 10_000,
+        connect_options: [timeout: 3000]
+      )
+
+  @doc """
   Sends a pre-approved template message (e.g. `hello_world`). Templates are the
   only message type allowed to open a conversation outside the 24h customer
   service window, so this is the right call for a first proactive test message.
   """
-  def send_template(%Connection{} = connection, to, template_name, language_code \\ "en_US") do
+  def send_template(connection, to, template_name, language_code \\ "en_US")
+      when is_struct(connection, Connection) or is_struct(connection, SharedLine) do
     message = %{
       type: "template",
       template: %{name: template_name, language: %{code: language_code}}
@@ -84,12 +118,36 @@ defmodule Sokochat.Meta.Sender do
 
   defp send_message(connection, to, message), do: do_send(connection, to, message, true)
 
-  defp do_send(
-         %Connection{phone_number_id: phone_number_id, access_token: token} = connection,
-         to,
-         message,
-         retry_media?
-       ) do
+  defp post(connection, body) do
+    options =
+      req_options()
+      |> Keyword.merge(
+        url: "#{base_url()}/#{connection.phone_number_id}/messages",
+        headers: [
+          {"authorization", "Bearer #{connection.access_token}"},
+          {"content-type", "application/json"}
+        ],
+        json: body,
+        retry: false,
+        receive_timeout: 8_000
+      )
+
+    case Req.post(options) do
+      {:ok, %Req.Response{status: status}} when status in 200..299 ->
+        {:ok, :shown}
+
+      {:ok, %Req.Response{status: status, body: response_body}} ->
+        {:error, format_api_error(status, response_body)}
+
+      {:error, reason} ->
+        Logger.warning("WhatsApp typing indicator failed: #{inspect(reason)}")
+        {:error, "transport error: #{inspect(reason)}"}
+    end
+  end
+
+  defp do_send(connection, to, message, retry_media?, overrides \\ []) do
+    phone_number_id = connection.phone_number_id
+    token = connection.access_token
     body = Map.merge(%{messaging_product: "whatsapp", to: to(to)}, message)
 
     options =
@@ -102,6 +160,7 @@ defmodule Sokochat.Meta.Sender do
         ],
         json: body
       )
+      |> Keyword.merge(overrides)
 
     case Req.post(options) do
       {:ok, %Req.Response{status: status, body: response_body}} when status in 200..299 ->
@@ -223,9 +282,14 @@ defmodule Sokochat.Meta.Sender do
       |> Enum.take(3)
       |> Enum.with_index()
       |> Enum.map(fn {label, index} ->
+        {id, title} =
+          if is_map(label),
+            do: {value(label, "id") || "btn_#{index}", value(label, "title") || "Choose"},
+            else: {"btn_#{index}", to_string(label)}
+
         %{
           type: "reply",
-          reply: %{id: "btn_#{index}", title: truncate(to_string(label), 20)}
+          reply: %{id: truncate(id, 200), title: truncate(title, 20)}
         }
       end)
 
@@ -247,7 +311,7 @@ defmodule Sokochat.Meta.Sender do
       |> Enum.with_index()
       |> Enum.map(fn {item, index} ->
         %{
-          id: "row_#{index}",
+          id: truncate(value(item, "id") || "row_#{index}", 200),
           title: truncate(value(item, "title") || "Option #{index + 1}", 24),
           description: truncate(value(item, "description") || "", 72)
         }

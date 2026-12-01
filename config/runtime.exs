@@ -49,6 +49,10 @@ env_value = fn key ->
   end
 end
 
+if line_id = env_value.("MARKETPLACE_SHARED_LINE_ID") do
+  config :sokochat, :marketplace_shared_line_id, String.to_integer(line_id)
+end
+
 # config/runtime.exs is executed for all environments, including
 # during releases. It is executed after compilation and before the
 # system starts, so it is typically used to load production configuration
@@ -112,6 +116,31 @@ config :sokochat, :openai,
   text_verbosity: "low",
   max_output_tokens: 1024
 
+ai_backend =
+  if config_env() == :test,
+    do: env_value.("TEST_AI_BACKEND") || "openai",
+    else: env_value.("AI_BACKEND") || "openai"
+
+unless ai_backend in ["openai", "pi"], do: raise("AI_BACKEND must be openai or pi")
+
+pi_service_token = env_value.("PI_SERVICE_TOKEN")
+pi_url = env_value.("PI_URL") || "http://127.0.0.1:4100"
+pi_uri = URI.parse(pi_url)
+
+if pi_uri.scheme != "https" and
+     not (pi_uri.scheme == "http" and pi_uri.host in ["127.0.0.1", "localhost", "::1"]) do
+  raise "PI_URL must use HTTPS outside loopback"
+end
+
+if ai_backend == "pi" and (is_nil(pi_service_token) or byte_size(pi_service_token) < 32) do
+  raise "PI_SERVICE_TOKEN must contain at least 32 characters when AI_BACKEND=pi"
+end
+
+config :sokochat, :intelligence,
+  backend: ai_backend,
+  pi_url: pi_url,
+  pi_token: pi_service_token
+
 # Embeddings power semantic retrieval (RAG) over catalog items. `dimensions`
 # must match the `vector(N)` column in the catalog_items migration.
 config :sokochat, :embeddings,
@@ -122,7 +151,10 @@ config :sokochat, :embeddings,
 # WhatsApp Cloud API. Per-workspace credentials (phone number id, WABA id, access
 # token) are configured in the dashboard at /workspaces/:id/meta. Only the Graph
 # API version is global. Confirm the current version in your Meta app's dashboard.
-config :sokochat, :meta, graph_api_version: env_value.("WHATSAPP_GRAPH_API_VERSION") || "v21.0"
+config :sokochat, :meta,
+  graph_api_version: env_value.("WHATSAPP_GRAPH_API_VERSION") || "v21.0",
+  app_secret: env_value.("META_APP_SECRET"),
+  require_signature: config_env() == :prod
 
 if config_env() == :prod do
   database_url =
@@ -218,4 +250,17 @@ if config_env() == :prod do
   #     config :swoosh, :api_client, Swoosh.ApiClient.Hackney
   #
   # See https://hexdocs.pm/swoosh/Swoosh.html#module-installation for details.
+
+  if bucket = System.get_env("S3_BUCKET") do
+    config :sokochat, Sokochat.Storage,
+      adapter: :s3,
+      bucket: bucket,
+      access_key_id: System.fetch_env!("S3_ACCESS_KEY_ID"),
+      secret_access_key: System.fetch_env!("S3_SECRET_ACCESS_KEY"),
+      scheme: System.get_env("S3_SCHEME", "http"),
+      host: System.fetch_env!("S3_HOST"),
+      port: String.to_integer(System.get_env("S3_PORT", "9000")),
+      region: System.get_env("S3_REGION", "us-east-1"),
+      public_base_url: System.fetch_env!("S3_PUBLIC_BASE_URL")
+  end
 end

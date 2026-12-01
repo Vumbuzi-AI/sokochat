@@ -1,41 +1,22 @@
 @import "tailwindcss/base";
+@import "./soko-tokens.css";
+@import "./soko-components.css";
+@import "./soko-desk.css";
+@import "./soko-inbox.css";
+@import "./soko-public.css";
+@import "./soko-landing.css";
+@import "./whatsapp-phone.css";
 @import "tailwindcss/components";
 @import "tailwindcss/utilities";
 
 @layer base {
   body {
-    @apply bg-n50 font-sans text-base leading-[1.5] text-n800 antialiased;
-  }
-}
-@layer components {
-  .container-x {
-    @apply mx-auto w-full max-w-container px-6;
-  }
-  .section-title {
-    @apply text-[20px] font-semibold uppercase text-primary;
-  }
-  .h1 {
-    @apply text-[42px] font-bold leading-[1.2] md:text-[48px] lg:text-[56px];
-  }
-  .h2 {
-    @apply text-[36px] font-semibold leading-[1.2] md:text-[42px] lg:text-[48px];
-  }
-  .h5 {
-    @apply text-2xl font-semibold leading-[1.2];
-  }
-  .btn {
-    @apply inline-flex min-h-[48px] items-center justify-center gap-2 rounded-lg border px-4 py-3 text-base font-normal no-underline transition-transform duration-300 will-change-transform hover:-translate-y-1;
-  }
-  .btn-primary {
-    @apply border-primary bg-primary text-n50;
-  }
-  .btn-secondary {
-    @apply border-n100 bg-n50 text-n800 shadow-[0_4px_8px_rgba(0,0,0,0.1)] hover:border-primary;
-  }
-  .btn-sm {
-    @apply min-h-[40px] px-3 py-2;
-  }
-  .btn-lg {
-    @apply min-h-[56px] px-6 py-4;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: var(--leading-soko-body);
+    letter-spacing: var(--tracking-soko-ui);
+    color: var(--color-soko-ink);
+    background: var(--color-soko-white);
+    -webkit-font-smoothing: antialiased;
   }
 }

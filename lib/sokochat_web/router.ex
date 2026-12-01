@@ -11,6 +11,7 @@ defmodule SokochatWeb.Router do
     plug :protect_from_forgery
     plug :put_secure_browser_headers
     plug :fetch_current_user
+    plug :fetch_last_workspace
   end
 
   pipeline :api do
@@ -22,6 +23,8 @@ defmodule SokochatWeb.Router do
 
     live_session :marketing, on_mount: [{SokochatWeb.UserAuth, :mount_current_user}] do
       live "/", HomeLive.Index, :index
+      live "/privacy", LegalLive, :privacy
+      live "/terms", LegalLive, :terms
     end
   end
 
@@ -29,11 +32,17 @@ defmodule SokochatWeb.Router do
     pipe_through :api
 
     get "/test/products", ProductController, :index
+
+    get "/intelligence/workspaces/:workspace_id/conversations/:conversation_id/tools/:tool",
+        IntelligenceToolController,
+        :show
   end
 
   scope "/webhooks", SokochatWeb do
     pipe_through :api
 
+    get "/whatsapp", WebhookController, :handle_shared_verification
+    post "/whatsapp", WebhookController, :handle_shared_message
     get "/whatsapp/:slug", WebhookController, :handle_verification
     post "/whatsapp/:slug", WebhookController, :handle_message
   end
@@ -87,11 +96,20 @@ defmodule SokochatWeb.Router do
     pipe_through [:browser]
 
     live_session :require_authenticated_user,
-      on_mount: [{SokochatWeb.UserAuth, :ensure_authenticated}] do
+      on_mount: [
+        {SokochatWeb.UserAuth, :ensure_authenticated},
+        {SokochatWeb.DeskNotices, :default}
+      ] do
       live "/workspaces", WorkspacesLive.Index, :index
       live "/workspaces/new", WorkspacesLive.Form, :new
-      live "/workspaces/:id", WorkspacesLive.Setup, :setup
+      live "/shared-line", WorkspacesLive.SharedLine, :edit
+      live "/workspaces/:id", WorkspacesLive.Setup, :business
       live "/workspaces/:id/edit", WorkspacesLive.Form, :edit
+      live "/workspaces/:id/products", WorkspacesLive.Setup, :products
+      live "/workspaces/:id/cta", WorkspacesLive.Setup, :cta
+      live "/workspaces/:id/connection", WorkspacesLive.Setup, :meta
+      live "/workspaces/:id/analytics", WorkspacesLive.Analytics, :show
+      live "/workspaces/:id/inbox", WorkspacesLive.Inbox, :index
       live "/workspaces/:id/endpoint", WorkspacesLive.Endpoint, :show
       live "/workspaces/:id/cta_rules", WorkspacesLive.CTARules, :show
       live "/workspaces/:id/playground", PlaygroundLive, :show

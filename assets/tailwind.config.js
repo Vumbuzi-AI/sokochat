@@ -2,8 +2,6 @@
 // https://tailwindcss.com/docs/configuration
 
 const plugin = require("tailwindcss/plugin");
-const fs = require("fs");
-const path = require("path");
 
 module.exports = {
   content: [
@@ -14,10 +12,46 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ["Poppins", "ui-sans-serif", "system-ui", "sans-serif"],
+        sans: ["var(--font-sans)"],
+        display: ["var(--font-display)"],
+        mono: ["var(--font-mono)"],
       },
       maxWidth: { container: "1312px" },
+      borderRadius: {
+        "soko-6": "var(--radius-soko-6)",
+        "soko-10": "var(--radius-soko-10)",
+        "soko-14": "var(--radius-soko-14)",
+        "soko-20": "var(--radius-soko-20)",
+        "soko-28": "var(--radius-soko-28)",
+      },
+      letterSpacing: {
+        "soko-display": "var(--tracking-soko-display)",
+        "soko-heading": "var(--tracking-soko-heading)",
+        "soko-ui": "var(--tracking-soko-ui)",
+      },
       colors: {
+        soko: {
+          ink: "var(--color-soko-ink)",
+          "ink-2": "var(--color-soko-ink-2)",
+          "ink-3": "var(--color-soko-ink-3)",
+          line: "var(--color-soko-line)",
+          "line-2": "var(--color-soko-line-2)",
+          white: "var(--color-soko-white)",
+          base: "var(--color-soko-base)",
+          stage: "var(--color-soko-stage)",
+          forest: "var(--color-soko-forest)",
+          "forest-hover": "var(--color-soko-forest-hover)",
+          mint: "var(--color-soko-mint)",
+          "mint-wash": "var(--color-soko-mint-wash)",
+          danger: "var(--color-soko-danger)",
+          "danger-hover": "var(--color-soko-danger-hover)",
+          "danger-wash": "var(--color-soko-danger-wash)",
+          amber: "var(--color-soko-amber)",
+          "amber-wash": "var(--color-soko-amber-wash)",
+          field: "var(--color-soko-field)",
+          hover: "var(--color-soko-hover)",
+          divider: "var(--color-soko-divider)",
+        },
         primary: "#0f9c5c",
         "primary-light": "#ecfcf2",
         n50: "#fefefd",
@@ -60,52 +94,5 @@ module.exports = {
       ]),
     ),
 
-    // Embeds Heroicons (https://heroicons.com) into your app.css bundle
-    // See your `CoreComponents.icon/1` for more information.
-    //
-    plugin(function ({ matchComponents, theme }) {
-      let iconsDir = path.join(__dirname, "../deps/heroicons/optimized");
-      let values = {};
-      let icons = [
-        ["", "/24/outline"],
-        ["-solid", "/24/solid"],
-        ["-mini", "/20/solid"],
-        ["-micro", "/16/solid"],
-      ];
-      icons.forEach(([suffix, dir]) => {
-        fs.readdirSync(path.join(iconsDir, dir)).forEach((file) => {
-          let name = path.basename(file, ".svg") + suffix;
-          values[name] = { name, fullPath: path.join(iconsDir, dir, file) };
-        });
-      });
-      matchComponents(
-        {
-          hero: ({ name, fullPath }) => {
-            let content = fs
-              .readFileSync(fullPath)
-              .toString()
-              .replace(/\r?\n|\r/g, "");
-            let size = theme("spacing.6");
-            if (name.endsWith("-mini")) {
-              size = theme("spacing.5");
-            } else if (name.endsWith("-micro")) {
-              size = theme("spacing.4");
-            }
-            return {
-              [`--hero-${name}`]: `url('data:image/svg+xml;utf8,${content}')`,
-              "-webkit-mask": `var(--hero-${name})`,
-              mask: `var(--hero-${name})`,
-              "mask-repeat": "no-repeat",
-              "background-color": "currentColor",
-              "vertical-align": "middle",
-              display: "inline-block",
-              width: size,
-              height: size,
-            };
-          },
-        },
-        { values },
-      );
-    }),
   ],
 };

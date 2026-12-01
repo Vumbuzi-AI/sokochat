@@ -31,6 +31,9 @@ sokochat-*.tar
 # Ignore digested assets cache.
 /priv/static/cache_manifest.json
 
+# Product images stored by the local adapter.
+/priv/static/uploads/
+
 # In case you use Node.js/npm, you want to ignore these.
 npm-debug.log
 /assets/node_modules/
@@ -39,3 +42,8 @@ npm-debug.log
 .env
 .env.local
 .env.*.local
+
+# Local Pi intelligence dependencies, durable sessions, and request snapshots.
+/services/pi-intelligence/node_modules/
+/services/pi-intelligence/data/
+!/services/pi-intelligence/package-lock.json

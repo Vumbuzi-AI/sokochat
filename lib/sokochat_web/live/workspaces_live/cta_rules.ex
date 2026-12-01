@@ -271,7 +271,7 @@ defmodule SokochatWeb.WorkspacesLive.CTARules do
   @impl true
   def render(assigns) do
     ~H"""
-    <section :if={@workspace} class="space-y-8">
+    <section :if={@workspace} class="px-4 py-10 sm:px-8 space-y-8">
       <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div class="space-y-3">
           <p class="text-sm font-medium text-zinc-500">{@workspace.name}</p>
@@ -537,13 +537,9 @@ defmodule SokochatWeb.WorkspacesLive.CTARules do
               <% end %>
 
               <:actions>
-                <button
-                  type="button"
-                  phx-click="close_rule_form"
-                  class="text-sm font-semibold text-zinc-600 hover:text-zinc-900"
-                >
+                <.button type="button" tone="secondary" phx-click="close_rule_form">
                   Cancel
-                </button>
+                </.button>
                 <.button>{if @editing_rule, do: "Save changes", else: "Create rule"}</.button>
               </:actions>
             </.simple_form>

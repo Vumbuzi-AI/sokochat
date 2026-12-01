@@ -1,13 +1,12 @@
 defmodule SokochatWeb.WorkspacesLive.Setup do
   @moduledoc """
-  Unified "Live-Build" workspace setup experience: a three-step stepper
-  (Products → CTA Rules → Meta) on the left, with a persistent WhatsApp
-  playground simulator docked on the right that exercises the live workspace
-  context as each step is configured.
+  Unified workspace setup. Business, products, CTA rules, and Meta each
+  live on their own page inside the workspace shell. The WhatsApp playground
+  and analytics are separate tabs.
   """
   use SokochatWeb, :live_view
 
-  import SokochatWeb.PlaygroundChat
+  import SokochatWeb.WorkspaceShell
 
   alias Ecto.Changeset
   alias Sokochat.AI.CtaRecommender
@@ -23,22 +22,29 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
   alias Sokochat.Meta
   alias Sokochat.Workspaces
 
-  @steps [:business, :products, :cta, :meta]
+  @variant_slots 4
 
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
      socket
-     |> assign(:page_title, "Workspace setup")
+     |> assign(:page_title, "Workspace")
+     |> assign(:workspaces, Workspaces.list_workspaces(socket.assigns.current_user.id))
      |> assign(:workspace, nil)
      |> assign(:active_step, :business)
      |> assign(:active_tab, "manual")
      |> assign(:active_modal, nil)
      |> assign(:lang, "EN")
+     |> assign(:variant_drafts, empty_variant_slots())
+     |> assign(:category_draft, "")
+     |> assign(:category_query, "")
+     |> assign(:details_open, false)
+     |> assign(:finding_location, false)
      # products / data ingestion
      |> assign(:endpoint, nil)
      |> assign(:catalog, nil)
      |> assign(:selected_item, nil)
+     |> assign(:confirming, nil)
      |> assign(:selected_field, nil)
      |> assign(:item_values, %{})
      |> assign(:preview_json, nil)
@@ -52,10 +58,13 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
      |> assign(:recommend_ref, nil)
      # meta
      |> assign(:connection, nil)
+     |> assign(:shared_line, nil)
+     |> assign(:shop_code, "")
+     |> assign(:wa_me_url, nil)
      |> assign(:data_ingestion_configured, false)
      |> assign(:cta_rules_configured, false)
      |> assign(:meta_configured, false)
-     # playground
+     # playground leftovers kept so existing message handlers still compile
      |> assign(:conversation, nil)
      |> assign(:phone_number, nil)
      |> assign(:subscribed_workspace_id, nil)
@@ -65,21 +74,29 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
      |> assign(:active_dispatch_ref, nil)
      |> assign_message_form("")
      |> stream(:messages, [])
-     |> allow_upload(:item_image,
-       accept: ~w(.jpg .jpeg .png .gif .webp),
-       max_entries: 1
-     )}
+     |> allow_upload(:cover,
+       accept: ~w(.jpg .jpeg .png .webp),
+       max_entries: 1,
+       max_file_size: 8_000_000
+     )
+     |> allow_upload(:extras,
+       accept: ~w(.jpg .jpeg .png .webp),
+       max_entries: 4,
+       max_file_size: 8_000_000
+     )
+     |> allow_variant_uploads(), layout: false}
   end
 
   @impl true
-  def handle_params(%{"id" => id} = params, _uri, socket) do
+  def handle_params(%{"id" => id}, _uri, socket) do
     case fetch_workspace(id, socket) do
       {:ok, workspace} ->
         {:noreply,
          socket
          |> maybe_subscribe(workspace.id)
          |> load_workspace(workspace)
-         |> apply_step(params)}
+         |> assign(:active_step, step_from_action(socket.assigns.live_action))
+         |> assign(:page_title, step_title(socket.assigns.live_action))}
 
       :error ->
         {:noreply,
@@ -89,31 +106,27 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     end
   end
 
-  defp apply_step(socket, params) do
-    case params["step"] do
-      step when step in ["business", "products", "cta", "meta"] ->
-        assign(socket, :active_step, String.to_existing_atom(step))
+  defp step_from_action(action) when action in [:business, :products, :cta, :meta], do: action
+  defp step_from_action(_action), do: :business
 
-      _ ->
-        socket
+  defp step_title(:products), do: "Products"
+  defp step_title(:cta), do: "Next steps"
+  defp step_title(:meta), do: "WhatsApp"
+  defp step_title(_), do: "Business"
+
+  defp step_subtitle(:business, _assigns), do: "Shop profile"
+
+  defp step_subtitle(:products, %{catalog: %{id: id, items: items}}) when not is_nil(id) do
+    case length(items || []) do
+      1 -> "1 product"
+      count -> "#{count} products"
     end
   end
 
-  # --- step navigation ----------------------------------------------------
+  defp step_subtitle(:cta, %{cta_rules: rules}) when rules != [], do: "#{length(rules)} rules"
+  defp step_subtitle(_step, _assigns), do: nil
 
   @impl true
-  def handle_event("goto_step", %{"step" => step}, socket) do
-    {:noreply, assign(socket, :active_step, to_step(step))}
-  end
-
-  def handle_event("next_step", _params, socket) do
-    {:noreply, assign(socket, :active_step, step_offset(socket.assigns.active_step, 1))}
-  end
-
-  def handle_event("prev_step", _params, socket) do
-    {:noreply, assign(socket, :active_step, step_offset(socket.assigns.active_step, -1))}
-  end
-
   def handle_event("set_lang", %{"lang" => lang}, socket) do
     {:noreply, assign(socket, :lang, lang)}
   end
@@ -131,6 +144,54 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
       |> Map.put(:action, :validate)
 
     {:noreply, assign_form(socket, :business_form, changeset)}
+  end
+
+  def handle_event("add_delivery_rate", _params, socket) do
+    {params, rates} = delivery_form_params(socket)
+    rates = if length(rates) < 8, do: rates ++ [%{"area" => "", "fee" => ""}], else: rates
+
+    changeset =
+      Workspaces.change_workspace(
+        socket.assigns.workspace,
+        Map.put(params, "delivery_rates", rates)
+      )
+
+    {:noreply, assign_form(socket, :business_form, changeset)}
+  end
+
+  def handle_event("remove_delivery_rate", %{"index" => index}, socket) do
+    {params, rates} = delivery_form_params(socket)
+    rates = List.delete_at(rates, String.to_integer(index))
+
+    changeset =
+      Workspaces.change_workspace(
+        socket.assigns.workspace,
+        Map.put(params, "delivery_rates", rates)
+      )
+
+    {:noreply, assign_form(socket, :business_form, changeset)}
+  end
+
+  def handle_event("find_business_location", _params, socket) do
+    url = Changeset.get_field(socket.assigns.business_form.source, :website_url)
+
+    if is_binary(url) and String.trim(url) != "" and not socket.assigns.finding_location do
+      id = socket.assigns.workspace.id
+
+      {:noreply,
+       socket
+       |> assign(:finding_location, true)
+       |> start_async({:website_location, id, url}, fn ->
+         Sokochat.Workspaces.Website.profile(url)
+       end)}
+    else
+      {:noreply,
+       put_flash(
+         socket,
+         :error,
+         "Add your website, or enter the address and delivery details below."
+       )}
+    end
   end
 
   def handle_event("save_business", %{"workspace" => params}, socket) do
@@ -205,6 +266,28 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     {:noreply, assign_form(socket, :catalog_form, changeset)}
   end
 
+  def handle_event("filter_categories", %{"category" => %{"query" => query}}, socket) do
+    {:noreply, assign(socket, :category_query, query)}
+  end
+
+  def handle_event("add_category", %{"name" => name}, socket) do
+    add_shop_category(socket, name)
+  end
+
+  def handle_event("add_category", %{"category" => %{"query" => query}}, socket) do
+    add_shop_category(socket, query)
+  end
+
+  def handle_event("remove_category", %{"name" => name}, socket) do
+    case Catalogs.remove_category(socket.assigns.catalog, name) do
+      {:ok, _catalog} ->
+        {:noreply, reload_products_state(socket, clear_selected_item: false)}
+
+      {:error, _changeset} ->
+        {:noreply, put_flash(socket, :error, "Could not remove that category.")}
+    end
+  end
+
   def handle_event("save_model", %{"catalog" => catalog_params}, socket) do
     case Catalogs.upsert_catalog(socket.assigns.workspace.id, catalog_params) do
       {:ok, _catalog} ->
@@ -275,7 +358,8 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
     {:noreply,
      socket
-     |> put_flash(:info, "Field removed from the model.")
+     |> assign(:active_modal, nil)
+     |> put_flash(:info, "#{field.label} removed.")
      |> reload_products_state(clear_selected_item: false)}
   end
 
@@ -286,22 +370,83 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
       |> Catalogs.change_item(item_params)
       |> Map.put(:action, :validate)
 
-    {:noreply, assign_form(socket, :item_form, changeset)}
+    drafts = drafts_from(item_params["variants"])
+    socket = keep_latest_variant_uploads(socket)
+
+    values =
+      case item_params["metadata"] do
+        metadata when is_map(metadata) -> metadata
+        _ -> socket.assigns.item_values
+      end
+
+    {:noreply,
+     socket
+     |> assign(:variant_drafts, drafts)
+     |> assign(:category_draft, item_params["category"] || "")
+     |> assign(:item_values, values)
+     |> assign(
+       :details_open,
+       socket.assigns.details_open or product_basics?(item_params["title"], drafts)
+     )
+     |> assign_form(:item_form, changeset)}
   end
 
   def handle_event("save_item", %{"item" => item_params}, socket) do
-    item_params =
-      case consume_item_image_upload(socket, socket.assigns.catalog.id) do
-        nil -> item_params
-        image_url -> Map.put(item_params, "image_url", image_url)
-      end
+    slots = drafts_from(item_params["variants"])
+    existing = socket.assigns.selected_item
 
-    case Catalogs.upsert_item(socket.assigns.catalog, item_params) do
+    cond do
+      not Enum.any?(slots, &complete_variant?/1) ->
+        {:noreply,
+         put_flash(socket, :error, "Add at least one variant with a name and a KES price.")}
+
+      is_nil(Catalogs.normalize_category_name(item_params["category"])) ->
+        {:noreply, put_flash(socket, :error, "Pick a category.")}
+
+      true ->
+        case store_product_images(socket, socket.assigns.catalog.id, existing) do
+          {:ok, socket, cover, extras} ->
+            case attach_variant_images(socket, socket.assigns.catalog.id, slots) do
+              {:error, socket, message} ->
+                {:noreply, put_flash(socket, :error, message)}
+
+              {:ok, socket, variants} ->
+                persist_item(socket, item_params, existing, variants, cover, extras)
+            end
+
+          {:error, socket, message} ->
+            {:noreply, put_flash(socket, :error, message)}
+        end
+    end
+  end
+
+  defp persist_item(socket, item_params, existing, variants, cover, extras) do
+    metadata =
+      ((existing && existing.metadata) || %{})
+      |> Map.put("variants", variants)
+      |> Map.put("images", extras)
+      |> Map.put("category", blank_to_nil(item_params["category"]))
+      |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+      |> Map.new()
+
+    attrs = %{
+      "id" => item_params["id"],
+      "title" => item_params["title"],
+      "description" => item_params["description"],
+      "currency" => "KES",
+      "price" => variant_floor(variants),
+      "image_url" => cover,
+      "status" => item_params["status"] || "active",
+      "source" => "manual",
+      "metadata" => metadata
+    }
+
+    case Catalogs.upsert_item(socket.assigns.catalog, attrs) do
       {:ok, _item} ->
         {:noreply,
          socket
          |> clear_item_uploads()
-         |> put_flash(:info, "Item saved.")
+         |> put_flash(:info, "Product saved.")
          |> assign(:active_modal, nil)
          |> reload_products_state()}
 
@@ -310,12 +455,53 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     end
   end
 
+  def handle_event("add_variant", _params, socket) do
+    drafts = socket.assigns.variant_drafts
+
+    drafts =
+      if length(drafts) < @variant_slots do
+        drafts ++ [blank_variant(drafts)]
+      else
+        drafts
+      end
+
+    {:noreply, assign(socket, :variant_drafts, drafts)}
+  end
+
+  def handle_event("remove_variant", %{"index" => index}, socket) do
+    index = String.to_integer(index)
+    {slot, drafts} = List.pop_at(socket.assigns.variant_drafts, index)
+    socket = cancel_variant_upload(socket, slot)
+    drafts = if drafts == [], do: empty_variant_slots(), else: drafts
+
+    {:noreply, assign(socket, :variant_drafts, drafts)}
+  end
+
+  def handle_event("clear_variant_photo", %{"index" => index}, socket) do
+    index = String.to_integer(index)
+    drafts = socket.assigns.variant_drafts
+    slot = Enum.at(drafts, index) || %{}
+    socket = cancel_variant_upload(socket, slot)
+
+    slot =
+      slot
+      |> Map.put("image_url", "")
+      |> Map.put("clear_image", "true")
+
+    {:noreply, assign(socket, :variant_drafts, List.replace_at(drafts, index, slot))}
+  end
+
   def handle_event("new_item", _params, socket) do
+    categories = Catalogs.shop_categories(socket.assigns.catalog)
+
     {:noreply,
      socket
      |> clear_item_uploads()
      |> assign(:selected_item, nil)
      |> assign(:item_values, %{})
+     |> assign(:variant_drafts, empty_variant_slots())
+     |> assign(:category_draft, if(match?([_], categories), do: hd(categories), else: ""))
+     |> assign(:details_open, false)
      |> assign_form(:item_form, Catalogs.change_item(blank_item(socket.assigns.catalog.id)))
      |> assign(:active_modal, :item)}
   end
@@ -328,8 +514,18 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
      |> clear_item_uploads()
      |> assign(:selected_item, item)
      |> assign(:item_values, item.metadata || %{})
+     |> assign(:variant_drafts, slots_from_item(item))
+     |> assign(:details_open, product_basics?(item.title, slots_from_item(item)))
+     |> assign(:category_draft, category_of(item))
      |> assign_form(:item_form, Catalogs.change_item(item))
      |> assign(:active_modal, :item)}
+  end
+
+  def handle_event("confirm_delete", %{"kind" => kind, "id" => id}, socket) do
+    {:noreply,
+     socket
+     |> assign(:confirming, confirmation(kind, id, socket.assigns))
+     |> assign(:active_modal, :confirm_delete)}
   end
 
   def handle_event("delete_item", %{"id" => id}, socket) do
@@ -338,7 +534,8 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
     {:noreply,
      socket
-     |> put_flash(:info, "Item deleted.")
+     |> assign(:active_modal, nil)
+     |> put_flash(:info, "#{item.title} deleted.")
      |> reload_products_state()}
   end
 
@@ -394,7 +591,8 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
     {:noreply,
      socket
-     |> put_flash(:info, "CTA rule deleted.")
+     |> assign(:active_modal, nil)
+     |> put_flash(:info, "Rule deleted.")
      |> reload_cta_state()}
   end
 
@@ -485,6 +683,52 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     end
   end
 
+  def handle_event("update_shop_code", %{"shop_code" => shop_code}, socket) do
+    {:noreply, assign(socket, :shop_code, shop_code)}
+  end
+
+  def handle_event("join_shared_line", _params, socket) do
+    shared_line = socket.assigns.shared_line
+
+    case Meta.join_shared_line(socket.assigns.workspace, shared_line, socket.assigns.shop_code) do
+      {:ok, workspace} ->
+        {:noreply,
+         socket
+         |> assign(:workspace, workspace)
+         |> assign(:shop_code, workspace.shop_code)
+         |> assign(:wa_me_url, Meta.shop_wa_me_url(shared_line, workspace))
+         |> assign(:meta_configured, shared_line.status == "active")
+         |> put_flash(:info, "This shop now uses the shared WhatsApp line.")}
+
+      {:error, %Changeset{} = changeset} ->
+        message =
+          changeset
+          |> Changeset.traverse_errors(fn {msg, _opts} -> msg end)
+          |> Enum.map(fn {field, msgs} -> "#{field} #{Enum.join(msgs, ", ")}" end)
+          |> Enum.join("; ")
+
+        {:noreply, put_flash(socket, :error, message)}
+    end
+  end
+
+  def handle_event("leave_shared_line", _params, socket) do
+    case Meta.leave_shared_line(socket.assigns.workspace) do
+      {:ok, workspace} ->
+        connection = socket.assigns.connection
+
+        {:noreply,
+         socket
+         |> assign(:workspace, workspace)
+         |> assign(:shop_code, workspace.slug)
+         |> assign(:wa_me_url, nil)
+         |> assign(:meta_configured, connection && connection.status == "active")
+         |> put_flash(:info, "This shop left the shared WhatsApp line.")}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, "Could not leave the shared line.")}
+    end
+  end
+
   # --- playground ---------------------------------------------------------
 
   def handle_event("send_message", %{"playground" => %{"message" => message}}, socket) do
@@ -502,6 +746,49 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     end
 
     {:noreply, reset_playground(socket)}
+  end
+
+  def handle_async({:website_location, id, url}, {:ok, {:ok, details}}, socket) do
+    socket = assign(socket, :finding_location, false)
+
+    if socket.assigns.workspace.id == id and
+         Changeset.get_field(socket.assigns.business_form.source, :website_url) == url do
+      source = socket.assigns.business_form.source
+      suggestions = Map.take(details, ["location", "opening_hours", "map_url"])
+
+      params =
+        Enum.reduce(suggestions, source.params || %{}, fn {key, value}, acc ->
+          if Changeset.get_field(source, String.to_existing_atom(key)) in [nil, ""],
+            do: Map.put(acc, key, value),
+            else: acc
+        end)
+
+      message =
+        if suggestions == %{},
+          do: "No address or hours found. Enter your details below.",
+          else:
+            "Website checked. Empty fields were filled where details were found. Review them, then save."
+
+      {:noreply,
+       socket
+       |> assign_form(
+         :business_form,
+         Workspaces.change_workspace(socket.assigns.workspace, params)
+       )
+       |> put_flash(:info, message)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_async({:website_location, _id, _url}, _failure, socket) do
+    {:noreply,
+     socket
+     |> assign(:finding_location, false)
+     |> put_flash(
+       :error,
+       "Could not read the website. Enter the address and delivery details below, or try again."
+     )}
   end
 
   @impl true
@@ -574,6 +861,12 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     end
   end
 
+  def handle_info({:ai_turn_failed, workspace_id, reason}, socket) do
+    if socket.assigns.workspace && socket.assigns.workspace.id == workspace_id,
+      do: {:noreply, put_flash(socket, :error, reason)},
+      else: {:noreply, socket}
+  end
+
   def handle_info({:conversation_cleared, workspace_id}, socket) do
     if socket.assigns.workspace && socket.assigns.workspace.id == workspace_id do
       {:noreply, reset_playground(socket)}
@@ -596,415 +889,316 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   @impl true
   def render(assigns) do
-    assigns =
-      assigns
-      |> assign(:custom_fields, custom_fields(assigns[:catalog]))
-      |> assign(:step_number, step_index(assigns.active_step))
+    assigns = assign(assigns, :custom_fields, custom_fields(assigns[:catalog]))
 
     ~H"""
-    <section :if={@workspace} class="space-y-5">
-      <nav class="flex items-center gap-1.5 text-[13px] text-n500">
-        <.link navigate={~p"/workspaces"} class="transition hover:text-n400">Workspaces</.link>
-        <span>/</span>
-        <span class="text-n400">{@workspace.name}</span>
-      </nav>
+    <.shell
+      :if={@workspace}
+      workspace={@workspace}
+      workspaces={@workspaces}
+      current_user={@current_user}
+      tab={@active_step}
+      title={@page_title}
+      subtitle={step_subtitle(@active_step, assigns)}
+      flash={@flash}
+      inbox_counts={@inbox_counts}
+    >
+      <:actions :if={@active_step == :business}>
+        <.button form="business-form" size="sm" disabled={business_unchanged?(@business_form)}>
+          Save changes
+        </.button>
+      </:actions>
+      <:actions :if={
+        @active_step == :products and not is_nil(@catalog.id) and (@catalog.items || []) != []
+      }>
+        <.button type="button" size="sm" phx-click="new_item">
+          <.icon name="plus" /> Add product
+        </.button>
+      </:actions>
+      <:actions :if={@active_step == :cta and @cta_rules != []}>
+        <.recommend_button recommending={@recommending} />
+        <.button type="button" size="sm" phx-click="open_add_rule">
+          <.icon name="plus" /> Add rule
+        </.button>
+      </:actions>
 
-      <div class="flex min-h-[680px] overflow-hidden rounded-2xl border border-n300 bg-n200 shadow-[0_8px_24px_rgba(0,0,0,0.05)]">
-        <%!-- LEFT: guided configuration workspace --%>
-        <main class="flex-1 overflow-y-auto p-4 max-h-[calc(100vh-150px)]">
-          <div class="mx-auto w-[100%]">
-            <%!-- sticky progress workflow header --%>
-            <div class="mb-8 flex flex-col gap-4 border-b border-n300 pb-6 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary">
-                  <.icon name="hero-swatch-mini" class="h-4 w-4" />
-                  <span>Workspace Engine Construction</span>
-                </div>
-                <h1 class="mt-1 text-3xl font-bold text-n900">{@workspace.name}</h1>
-              </div>
-
-              <div class="flex items-center gap-4 rounded-lg border border-n100 bg-n50 p-3 text-sm text-n500 shadow-sm">
-                <div class="text-right">
-                  <span class="block font-semibold text-primary">Step {@step_number} of 4</span>
-                  <span class="text-xs font-light text-n400">{step_caption(@active_step)}</span>
-                </div>
-                <div class="relative h-3 w-28 overflow-hidden rounded-full bg-n300">
-                  <div
-                    class="h-full rounded-full bg-primary transition-all duration-500 ease-out"
-                    style={"width: #{round(@step_number / 4 * 100)}%"}
-                  >
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <%!-- step tabs --%>
-            <div class="mb-6 flex flex-wrap items-center gap-2">
-              <.step_pill step={:business} active={@active_step} index="1" label="Business" />
-              <.step_chevron />
-              <.step_pill step={:products} active={@active_step} index="2" label="Products" />
-              <.step_chevron />
-              <.step_pill step={:cta} active={@active_step} index="3" label="CTA Rules" />
-              <.step_chevron />
-              <.step_pill step={:meta} active={@active_step} index="4" label="Meta" />
-            </div>
-
-            <%!-- active content card --%>
-            <div class="rounded-lg border border-n100 bg-n50 p-6 shadow-[0_8px_24px_rgba(0,0,0,0.04)] lg:p-8">
-              <.business_step :if={@active_step == :business} {assigns} />
-              <.products_step :if={@active_step == :products} {assigns} />
-              <.cta_step :if={@active_step == :cta} {assigns} />
-              <.meta_step :if={@active_step == :meta} {assigns} />
-
-              <%!-- workflow actions --%>
-              <div class="mt-10 flex items-center justify-between border-t border-n300 pt-6">
-                <button
-                  type="button"
-                  phx-click="prev_step"
-                  disabled={@active_step == :business}
-                  class="inline-flex items-center gap-2 rounded-lg border border-n100 bg-n50 px-4 py-2 text-sm font-medium text-n800 shadow-[0_4px_8px_rgba(0,0,0,0.06)] transition hover:border-primary disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <.icon name="hero-arrow-left-mini" class="h-4 w-4" />
-                  <span>Back</span>
-                </button>
-
-                <button
-                  :if={@active_step != :meta}
-                  type="button"
-                  phx-click="next_step"
-                  class="inline-flex items-center gap-2 rounded-lg border border-primary bg-primary px-4 py-2 text-sm font-medium text-n50 transition hover:opacity-90"
-                >
-                  <span>{next_label(@active_step)}</span>
-                  <.icon name="hero-arrow-right-mini" class="h-4 w-4" />
-                </button>
-
-                <.link
-                  :if={@active_step == :meta}
-                  navigate={~p"/workspaces"}
-                  class="inline-flex items-center gap-2 rounded-lg border border-primary bg-primary px-4 py-2 text-sm font-medium text-n50 transition hover:opacity-90"
-                >
-                  <span>Finish setup</span>
-                  <.icon name="hero-check-mini" class="h-4 w-4" />
-                </.link>
-              </div>
-            </div>
-          </div>
-        </main>
-
-        <%!-- RIGHT: persistent live playground sidebar --%>
-        <.playground_panel {assigns} />
-      </div>
+      <.business_step :if={@active_step == :business} {assigns} />
+      <.products_step :if={@active_step == :products} {assigns} />
+      <.cta_step :if={@active_step == :cta} {assigns} />
+      <.meta_step :if={@active_step == :meta} {assigns} />
 
       <.catalog_model_modal :if={@active_modal == :model} {assigns} />
       <.field_modal :if={@active_modal == :field} {assigns} />
       <.item_modal :if={@active_modal == :item} {assigns} />
+      <.confirm_delete_modal :if={@active_modal == :confirm_delete} confirming={@confirming} />
       <.cta_rule_modal :if={@active_modal == :cta_rule} {assigns} />
-    </section>
+    </.shell>
     """
   end
 
-  # --- stepper chrome -----------------------------------------------------
+  # --- business ------------------------------------------------------------
 
-  attr :step, :atom, required: true
-  attr :active, :atom, required: true
-  attr :index, :string, required: true
-  attr :label, :string, required: true
+  defp delivery_form_params(socket) do
+    source = socket.assigns.business_form.source
+    params = source.params || %{}
 
-  defp step_pill(assigns) do
-    ~H"""
-    <button
-      type="button"
-      phx-click="goto_step"
-      phx-value-step={@step}
-      class={[
-        "inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-medium transition",
-        (@active == @step && "border-primary bg-primary-light text-primary") ||
-          "border-n300 bg-n50 text-n500 hover:border-primary/40 hover:text-n800"
-      ]}
-    >
-      <span class={[
-        "flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold",
-        (@active == @step && "bg-primary text-n50") || "bg-n200 text-n500"
-      ]}>
-        {@index}
-      </span>
-      {@label}
-    </button>
-    """
+    rates =
+      case params["delivery_rates"] do
+        rates when is_map(rates) ->
+          rates
+          |> Enum.sort_by(fn {key, _} -> String.to_integer(key) end)
+          |> Enum.map(&elem(&1, 1))
+
+        rates when is_list(rates) ->
+          rates
+
+        _ ->
+          Enum.map(Changeset.get_field(source, :delivery_rates), fn rate ->
+            %{
+              "id" => rate.id,
+              "area" => rate.area,
+              "fee" => rate.fee && Decimal.to_string(rate.fee)
+            }
+          end)
+      end
+
+    {params, rates}
   end
-
-  defp step_chevron(assigns) do
-    ~H"""
-    <.icon name="hero-chevron-right-mini" class="h-4 w-4 text-n400" />
-    """
-  end
-
-  # --- step 1: business profile -------------------------------------------
 
   defp business_step(assigns) do
     ~H"""
-    <div class="space-y-6">
-      <div>
-        <h3 class="text-xl font-semibold text-n900">Business Profile</h3>
-        <p class="mt-1 text-sm text-n400">
-          Tell the assistant who you are. This context grounds every reply and powers
-          smart CTA recommendations — your phone and location feed call, WhatsApp, and
-          map CTAs automatically.
-        </p>
-      </div>
-
-      <.simple_form for={@business_form} phx-change="validate_business" phx-submit="save_business">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <.input
-            field={@business_form[:company_name]}
-            label="Company name"
-            placeholder="Acme Retailers Ltd"
-          />
-          <.input
-            field={@business_form[:industry]}
-            label="Industry"
-            placeholder="Fashion, Electronics, Food..."
-          />
+    <.simple_form
+      id="business-form"
+      for={@business_form}
+      phx-change="validate_business"
+      phx-submit="save_business"
+      class="max-w-[880px] !gap-0"
+    >
+      <.section
+        title="Business profile"
+        text="Sokochat uses this to describe your shop when buyers ask."
+      >
+        <.input field={@business_form[:company_name]} label="Business name" placeholder="Soko Shoes" />
+        <div class="soko-field-row">
+          <.input field={@business_form[:industry]} label="Industry" placeholder="Footwear" />
           <.input
             field={@business_form[:phone_number]}
-            label="Phone number"
-            placeholder="+254700000000"
-          />
-          <.input
-            field={@business_form[:location]}
-            label="Location"
-            placeholder="Moi Avenue, Nairobi"
+            type="tel"
+            label="Phone"
+            placeholder="+254 712 345 678"
           />
         </div>
         <.input
+          field={@business_form[:website_url]}
+          type="url"
+          label="Website (optional)"
+          placeholder="https://yourshop.com"
+        />
+        <.button
+          type="button"
+          tone="secondary"
+          size="sm"
+          phx-click="find_business_location"
+          disabled={@finding_location}
+        >
+          {if @finding_location, do: "Finding details…", else: "Find details from website"}
+        </.button>
+        <p class="soko-hint">
+          Only empty address, map and hours fields are filled. Review, then save. No website? Enter your details below.
+        </p>
+      </.section>
+
+      <.section
+        title="Collection and delivery"
+        text="Buyers choose before confirming an order. Enter your delivery fees in KES."
+      >
+        <.input
+          field={@business_form[:pickup_enabled]}
+          type="checkbox"
+          label="Allow collection in store"
+        />
+        <.input
+          field={@business_form[:location]}
+          label="Pickup address"
+          placeholder="Building, shop number, street and town"
+        />
+        <.input
+          field={@business_form[:opening_hours]}
+          label="Opening hours"
+          placeholder="Monday–Saturday, 9am–6pm"
+        />
+        <.input
+          field={@business_form[:map_url]}
+          type="url"
+          label="Map link (optional)"
+          placeholder="https://maps.google.com/…"
+        />
+        <.input field={@business_form[:delivery_enabled]} type="checkbox" label="Offer delivery" />
+        <input
+          :if={Changeset.get_field(@business_form.source, :delivery_rates) == []}
+          type="hidden"
+          name="workspace[delivery_rates]"
+          value=""
+        />
+        <.inputs_for :let={rate} field={@business_form[:delivery_rates]}>
+          <div class="grid grid-cols-[minmax(0,1fr)_100px_32px] items-end gap-3">
+            <.input field={rate[:area]} label="Delivery area" placeholder="Nairobi CBD" />
+            <.input field={rate[:fee]} type="number" label="Fee (KES)" min="0" step="0.01" />
+            <.icon_button
+              icon="x"
+              aria-label="Remove delivery area"
+              phx-click="remove_delivery_rate"
+              phx-value-index={rate.index}
+            />
+          </div>
+        </.inputs_for>
+        <.error :for={{:delivery_rates, error} <- @business_form.source.errors}>
+          {translate_error(error)}
+        </.error>
+        <.button
+          type="button"
+          tone="secondary"
+          size="sm"
+          phx-click="add_delivery_rate"
+          disabled={length(Changeset.get_field(@business_form.source, :delivery_rates)) >= 8}
+        >
+          <.icon name="plus" /> Add delivery area
+        </.button>
+        <.input
+          field={@business_form[:delivery_quote_outside]}
+          type="checkbox"
+          label="Accept other areas for a delivery quote"
+        />
+        <p class="soko-hint">
+          Other areas show “Delivery fee to be confirmed by the seller.” A fee of 0 means free delivery. Up to eight areas.
+        </p>
+      </.section>
+
+      <.section
+        title="AI content"
+        text="Filled from your website when the shop is created. Sokochat uses this in replies. Change anything that is off."
+      >
+        <.input
+          field={@business_form[:ai_instructions]}
+          type="textarea"
+          label="What Sokochat should know"
+          rows="6"
+          placeholder="We sell sneakers in Nairobi. Sizes are EU. Prices are in KES. Same-day delivery inside the city."
+        />
+      </.section>
+
+      <.section
+        title="About"
+        text="A few lines buyers might ask about, like delivery or opening hours."
+      >
+        <.input
           field={@business_form[:about]}
           type="textarea"
-          label="About the business"
-          placeholder="What you sell, who you serve, your hours, delivery options, and anything the assistant should know."
+          label="Shop notes"
+          rows="4"
+          placeholder="We deliver in Nairobi the same day. Open Monday to Saturday, 9am to 7pm."
         />
+      </.section>
 
-        <:actions>
-          <.button>Save business profile</.button>
-        </:actions>
-      </.simple_form>
-    </div>
+      <.section title="WhatsApp line" text={whatsapp_line_text(@workspace)}>
+        <div
+          :if={@workspace.shared_line_id && @wa_me_url}
+          class="flex items-center gap-3 rounded-[12px] border border-soko-line bg-soko-white px-4 py-3"
+        >
+          <.icon name="whatsapp-logo" class="h-4 w-4 flex-none text-soko-ink-2" />
+          <span class="min-w-0 flex-1 truncate text-sm">{display_link(@wa_me_url)}</span>
+          <.badge>Connected</.badge>
+          <.button
+            id="copy-wa-me"
+            type="button"
+            tone="secondary"
+            size="sm"
+            phx-hook="ClipboardCopy"
+            data-copy={@wa_me_url}
+          >
+            <.icon name="copy" /> Copy link
+          </.button>
+        </div>
+        <div
+          :if={!(@workspace.shared_line_id && @wa_me_url)}
+          class="flex items-center gap-3 rounded-[12px] border border-soko-line bg-soko-white px-4 py-3"
+        >
+          <.icon name="whatsapp-logo" class="h-4 w-4 flex-none text-soko-ink-3" />
+          <span class="min-w-0 flex-1 text-sm text-soko-ink-2">Not connected yet</span>
+          <.button navigate={~p"/workspaces/#{@workspace.id}/connection"} tone="secondary" size="sm">
+            Connect
+          </.button>
+        </div>
+      </.section>
+    </.simple_form>
     """
   end
 
-  # --- step 2: products ---------------------------------------------------
+  defp whatsapp_line_text(workspace) do
+    "Buyers reach #{workspace.company_name || workspace.name} through the shared Sokochat number."
+  end
+
+  defp display_link(url), do: String.replace(url, ~r{^https?://}, "")
+
+  # --- products -----------------------------------------------------------
 
   defp products_step(assigns) do
     ~H"""
-    <div class="space-y-6">
-      <div>
-        <h3 class="text-xl font-semibold text-n900">Product Data Ingestion</h3>
-        <p class="mt-1 text-sm text-n400">
-          Curate products manually, or connect a live JSON feed. Mark one as the active source —
-          the AI reads only that source as its business context.
-        </p>
+    <div class="flex flex-col gap-4">
+      <div :if={!@catalog.id} class="grid min-h-[60vh] place-items-center">
+        <.empty
+          icon="package"
+          title="Set up your catalogue"
+          text="Tell Sokochat what you sell, then add products one by one."
+        >
+          <:actions>
+            <.button type="button" size="sm" phx-click="open_model">Set up catalogue</.button>
+          </:actions>
+        </.empty>
       </div>
 
-      <div class="flex gap-6 border-b border-n300">
-        <.tab_button
-          tab="manual"
-          active={@active_tab}
-          label="Manual Catalog"
-          icon="hero-squares-2x2-mini"
-        />
-        <.tab_button
-          tab="api"
-          active={@active_tab}
-          label="Live Sync (JSON API)"
-          icon="hero-bolt-mini"
-        />
-        <.tab_button
-          tab="preview"
-          active={@active_tab}
-          label="AI Context"
-          icon="hero-code-bracket-mini"
-        />
-      </div>
-
-      <%!-- Manual catalog --%>
-      <div :if={@active_tab == "manual"} class="space-y-6">
-        <.source_banner source="manual" active={@workspace.data_source} />
-        <div :if={!@catalog.id} class="space-y-6">
-          <.empty_state
-            icon="hero-squares-2x2"
-            title="Set up your catalog model"
-            body="Define a reusable schema for this shop, then add fields and items one by one without touching JSON."
+      <div :if={@catalog.id} class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap gap-2" role="tablist" aria-label="Catalogue">
+          <button
+            :for={
+              {tab, label} <- [
+                {"manual", "Products"},
+                {"categories", "Categories"},
+                {"fields", "Fields"}
+              ]
+            }
+            type="button"
+            role="tab"
+            class="soko-chip"
+            data-active={to_string(products_tab(@active_tab) == tab)}
+            aria-selected={to_string(products_tab(@active_tab) == tab)}
+            phx-click="switch_tab"
+            phx-value-tab={tab}
           >
-            <button
-              type="button"
-              phx-click="open_model"
-              class="inline-flex items-center gap-2 rounded-lg border border-primary bg-primary px-4 py-2 text-sm font-medium text-n50 transition hover:opacity-90"
-            >
-              <.icon name="hero-sparkles-mini" class="h-4 w-4" /> Set up catalog model
-            </button>
-          </.empty_state>
+            {label}
+          </button>
         </div>
-
-        <div :if={@catalog.id} class="space-y-6">
-          <%!-- fields --%>
-          <div class="rounded-lg border border-n300 bg-n100/40 p-4">
-            <div class="flex items-center justify-between">
-              <p class="text-[11px] font-semibold uppercase tracking-wider text-n400">
-                Custom fields
-              </p>
-              <button
-                type="button"
-                phx-click="new_field"
-                class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                <.icon name="hero-plus-mini" class="h-4 w-4" /> Add field
-              </button>
-            </div>
-            <div class="mt-3 flex flex-wrap gap-2">
-              <span
-                :for={field <- @catalog.fields || []}
-                class="group inline-flex items-center gap-1.5 rounded-full border border-n300 bg-n50 px-3 py-1 text-xs text-n800"
-              >
-                <span class="font-medium">{field.label}</span>
-                <span class="font-mono text-n400">{field.field_type}</span>
-                <button
-                  type="button"
-                  phx-click="edit_field"
-                  phx-value-id={field.id}
-                  class="text-n400 hover:text-primary"
-                >
-                  <.icon name="hero-pencil-square-mini" class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  phx-click="delete_field"
-                  phx-value-id={field.id}
-                  data-confirm="Remove this field from the model?"
-                  class="text-n400 hover:text-red-600"
-                >
-                  <.icon name="hero-x-mark-mini" class="h-3.5 w-3.5" />
-                </button>
-              </span>
-              <span :if={@catalog.fields == []} class="text-xs text-n400">
-                No extra fields yet. Core fields are already built in, and custom fields stay optional.
-              </span>
-            </div>
-          </div>
-
-          <div class="rounded-lg border border-n300 bg-n50 p-4">
-            <p class="text-[11px] font-semibold uppercase tracking-wider text-n400">
-              Base fields
-            </p>
-            <p class="mt-1 text-sm text-n500">
-              Every item already has these core fields. Keep custom fields for anything shop-specific.
-            </p>
-            <div class="mt-3 flex flex-wrap gap-2">
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Title
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Description
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Price
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Currency
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                URL
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Image
-              </span>
-              <span class="inline-flex items-center rounded-full bg-primary-light px-3 py-1 text-xs font-medium text-primary">
-                Status
-              </span>
-            </div>
-          </div>
-
-          <%!-- items as cards --%>
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div
-              :for={item <- @catalog.items || []}
-              class="group flex items-center justify-between rounded-lg border border-n300 bg-n50 p-4 transition-all hover:border-primary/30"
-            >
-              <div class="flex min-w-0 items-center gap-3">
-                <div class="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-md border border-n300 bg-n200 text-n500">
-                  <img
-                    :if={item.image_url}
-                    src={item.image_url}
-                    alt={item.title}
-                    class="h-full w-full object-cover"
-                  />
-                  <.icon :if={!item.image_url} name="hero-photo" class="h-6 w-6" />
-                </div>
-                <div class="min-w-0">
-                  <h4 class="truncate text-sm font-semibold text-n900">{item.title}</h4>
-                  <p class="truncate font-mono text-xs text-n400">
-                    {item.currency || "—"}{if item.price, do: " #{item.price}", else: ""}
-                  </p>
-                </div>
-              </div>
-              <div class="flex shrink-0 items-center gap-1">
-                <span class="inline-flex items-center rounded-full bg-primary-light px-2.5 py-0.5 text-xs font-medium text-primary">
-                  {item.status || "active"}
-                </span>
-                <button
-                  type="button"
-                  phx-click="edit_item"
-                  phx-value-id={item.id}
-                  class="p-1 text-n400 hover:text-n900"
-                >
-                  <.icon name="hero-pencil-square-mini" class="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  phx-click="delete_item"
-                  phx-value-id={item.id}
-                  data-confirm="Delete this item?"
-                  class="p-1 text-n400 hover:text-red-600"
-                >
-                  <.icon name="hero-trash-mini" class="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <%!-- add item card --%>
-            <button
-              type="button"
-              phx-click="new_item"
-              class="group flex items-center justify-center gap-3 rounded-lg border border-dashed border-n400 bg-n100/50 p-4 transition-all duration-300 hover:border-primary/50 hover:bg-primary-light/40"
-            >
-              <span class="flex h-8 w-8 items-center justify-center rounded-full bg-n50 text-n500 transition-all group-hover:bg-primary group-hover:text-n50">
-                <.icon name="hero-plus-mini" class="h-4 w-4" />
-              </span>
-              <span class="text-sm font-medium text-n600 transition-colors group-hover:text-primary">
-                Append New Catalog Item
-              </span>
-            </button>
-          </div>
-        </div>
+        <.source_banner source="manual" active={@workspace.data_source} />
       </div>
 
-      <%!-- JSON API --%>
-      <div :if={@active_tab == "api"} class="space-y-5">
-        <.source_banner source="api" active={@workspace.data_source} />
-        <div
-          :if={@endpoint.last_fetched_at}
-          class="flex items-center gap-2 rounded-lg border border-[#B7EBCF] bg-[#E8FFF3] px-4 py-2.5 text-[13px] font-medium text-primary"
-        >
-          <.icon name="hero-check-circle-mini" class="h-4 w-4" />
-          Last fetched: {last_fetched_label(@endpoint.last_fetched_at)}
-        </div>
+      <div :if={@catalog.id && products_tab(@active_tab) == "manual"}>
+        <.products_table items={@catalog.items || []} />
+      </div>
 
-        <div
-          :if={@test_error}
-          role="alert"
-          class="flex items-start gap-2 rounded-lg border border-[#FFCDD2] border-l-4 border-l-red-500 bg-red-50 px-4 py-3 text-[13px] text-n600"
-        >
-          <.icon name="hero-exclamation-circle-mini" class="mt-0.5 h-4 w-4 flex-none text-red-500" />
-          <span>{@test_error}</span>
-        </div>
+      <.categories_panel
+        :if={@catalog.id && @active_tab == "categories"}
+        categories={Catalogs.shop_categories(@catalog)}
+        query={@category_query}
+      />
+
+      <.fields_panel :if={@catalog.id && @active_tab == "fields"} fields={@custom_fields} />
+
+      <div :if={@active_tab == "api"} class="flex max-w-[640px] flex-col gap-4">
+        <.source_banner source="api" active={@workspace.data_source} />
+        <.banner :if={@endpoint.last_fetched_at}>
+          Last fetched {last_fetched_label(@endpoint.last_fetched_at)}
+        </.banner>
+        <.banner :if={@test_error} tone="danger">{@test_error}</.banner>
 
         <.simple_form for={@endpoint_form} phx-change="validate" phx-submit="submit">
           <.input field={@endpoint_form[:url]} label="URL" required />
@@ -1030,190 +1224,384 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
           <.input
             field={@endpoint_form[:refresh_strategy]}
             type="select"
-            label="Refresh strategy"
+            label="Refresh"
             options={[
               {"On demand", "on_demand"},
-              {"Every 60s", "poll_60s"},
-              {"Every 5 min", "poll_300s"}
+              {"Every 60 seconds", "poll_60s"},
+              {"Every 5 minutes", "poll_300s"}
             ]}
           />
-
           <:actions>
-            <button
-              type="submit"
-              name="endpoint[action]"
-              value="test"
-              class="inline-flex items-center justify-center rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:border-primary"
-            >
+            <.button type="submit" name="endpoint[action]" value="test" tone="secondary">
               Test connection
-            </button>
+            </.button>
             <.button name="endpoint[action]" value="save">Save endpoint</.button>
           </:actions>
         </.simple_form>
       </div>
 
-      <%!-- AI context preview --%>
-      <div :if={@active_tab == "preview"} class="space-y-3">
-        <div class="flex items-start justify-between gap-4">
-          <div class="flex items-center gap-2 rounded-lg border border-n300 bg-n100 px-4 py-2.5 text-[13px] text-n500">
-            <.icon name="hero-check-badge-mini" class="h-4 w-4 flex-none text-primary" />
-            <span>
-              Active source:
-              <span class="font-semibold text-n900">
-                {if @workspace.data_source == "api",
-                  do: "Live Sync (JSON API)",
-                  else: "Manual Catalog"}
-              </span>
-            </span>
-          </div>
-          <button
+      <div :if={@active_tab == "preview"} class="flex flex-col gap-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-sm text-soko-ink-2">
+            {preview_caption(@preview_label, @workspace.data_source)}
+          </p>
+          <.button
             type="button"
+            tone="secondary"
+            size="sm"
             phx-click="regenerate_ai_context"
-            phx-disable-with="Regenerating..."
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-n300 bg-n50 px-3 py-2 text-sm font-medium text-n800 transition hover:border-primary hover:text-primary"
+            phx-disable-with="Regenerating"
           >
-            <.icon name="hero-arrow-path" class="h-4 w-4" /> Regenerate AI context
-          </button>
+            <.icon name="arrow-clockwise" /> Regenerate AI context
+          </.button>
         </div>
-        <p class="text-sm text-n400">
-          {@preview_label || "The shared business context"} the assistant reads for this workspace.
-        </p>
-        <div :if={@preview_json} class="overflow-hidden rounded-lg border border-n300 bg-n50">
-          <pre class="code-panel overflow-x-auto px-5 py-4"><%= @preview_json %></pre>
-        </div>
-        <p :if={!@preview_json} class="text-sm text-n400">
-          Nothing to preview yet. Add catalog items or connect an API first.
+        <pre
+          :if={@preview_json}
+          class="overflow-x-auto rounded-soko-14 border border-soko-line bg-soko-white px-5 py-4 font-mono text-xs leading-5"
+        ><%= @preview_json %></pre>
+        <p :if={!@preview_json} class="text-sm text-soko-ink-2">
+          Nothing to preview yet. Add products or connect a feed first.
         </p>
       </div>
     </div>
     """
   end
 
-  # --- step 3: cta rules --------------------------------------------------
+  defp preview_caption(label, source) do
+    from = if source == "api", do: "your live feed", else: "your catalogue"
+    "#{label || "The shop context"} Sokochat reads from #{from}."
+  end
+
+  defp products_tab(tab) when tab in ["categories", "fields", "api", "preview"], do: tab
+  defp products_tab(_tab), do: "manual"
+
+  attr :items, :list, required: true
+
+  defp products_table(assigns) do
+    ~H"""
+    <div :if={@items == []} class="grid min-h-[50vh] place-items-center">
+      <.empty
+        icon="package"
+        title="No products yet"
+        text="Add your first product so Sokochat can answer buyers with it."
+      >
+        <:actions>
+          <.button type="button" phx-click="new_item"><.icon name="plus" /> Add product</.button>
+        </:actions>
+      </.empty>
+    </div>
+
+    <.table :if={@items != []} id="products" rows={@items} row_id={&"item-#{&1.id}"}>
+      <:col :let={item} label="Product">
+        <span class="flex min-w-0 items-center gap-3">
+          <img :if={item.image_url} src={item.image_url} alt="" class="soko-thumb" />
+          <span :if={!item.image_url} class="soko-thumb grid place-items-center text-soko-ink-3">
+            <.icon name="image" class="h-4 w-4" />
+          </span>
+          <span class="truncate font-medium">{item.title}</span>
+        </span>
+      </:col>
+      <:col :let={item} label="Category">
+        <span class="text-soko-ink-2">{category_of(item)}</span>
+      </:col>
+      <:col :let={item} label="Variants">
+        <span class="text-soko-ink-2">{variant_count_label(item)}</span>
+      </:col>
+      <:col :let={item} label="From" align="right">{price_from_label(item)}</:col>
+      <:col :let={item} label="Status">
+        <.badge tone={status_tone(item.status)}>{status_label(item.status)}</.badge>
+      </:col>
+      <:action :let={item}>
+        <.icon_button
+          icon="pencil-simple"
+          phx-click="edit_item"
+          phx-value-id={item.id}
+          aria-label={"Edit #{item.title}"}
+        />
+        <.icon_button
+          icon="trash"
+          phx-click="confirm_delete"
+          phx-value-kind="item"
+          phx-value-id={item.id}
+          aria-label={"Delete #{item.title}"}
+        />
+      </:action>
+    </.table>
+    """
+  end
+
+  defp variant_count_label(item) do
+    variants = variants_of(item)
+
+    base =
+      case variants do
+        [] -> "One price"
+        [_] -> "1 variant"
+        list -> "#{length(list)} variants"
+      end
+
+    photos = Enum.count(variants, &variant_photo?/1)
+    photo_label = if photos == 1, do: "1 photo", else: "#{photos} photos"
+    if photos > 0, do: "#{base} · #{photo_label}", else: base
+  end
+
+  defp variant_photo?(%{"image_url" => url}) when is_binary(url) and url != "", do: true
+  defp variant_photo?(_variant), do: false
+
+  defp price_from_label(item) do
+    prices =
+      item
+      |> variants_of()
+      |> Enum.map(& &1["price"])
+      |> Enum.reject(&is_nil/1)
+
+    case {prices, item.price} do
+      {[], nil} -> "No price"
+      {[], price} -> kes(price)
+      {prices, _} -> kes(Enum.min(prices))
+    end
+  end
+
+  defp kes(price) when is_number(price) do
+    whole = price |> round() |> Integer.to_string()
+
+    grouped =
+      whole
+      |> String.reverse()
+      |> String.graphemes()
+      |> Enum.chunk_every(3)
+      |> Enum.map_join(",", &Enum.join/1)
+      |> String.reverse()
+
+    "KES #{grouped}"
+  end
+
+  defp kes(price), do: "KES #{format_kes(price)}"
+
+  defp status_tone(status) when status in [nil, "active"], do: "success"
+  defp status_tone(_status), do: "neutral"
+
+  defp status_label(nil), do: "Active"
+  defp status_label(status), do: String.capitalize(status)
+
+  attr :categories, :list, required: true
+  attr :query, :string, required: true
+
+  defp categories_panel(assigns) do
+    assigns =
+      assign(
+        assigns,
+        :suggestions,
+        Catalogs.filter_suggested_categories(assigns.query, assigns.categories)
+      )
+
+    ~H"""
+    <div class="max-w-[640px] rounded-soko-14 border border-soko-line bg-soko-white p-4">
+      <h2 class="soko-section-title">Categories</h2>
+      <p class="soko-section-text">Choose what you sell. Each product picks one.</p>
+
+      <form
+        id="shop-categories"
+        phx-change="filter_categories"
+        phx-submit="add_category"
+        class="mt-4 flex items-end gap-2"
+      >
+        <.input
+          type="search"
+          name="category[query]"
+          id="category-query"
+          value={@query}
+          label="Category"
+          autocomplete="off"
+          placeholder="Search or type a category"
+          class="min-w-0 flex-1"
+        />
+        <.button type="submit" tone="secondary"><.icon name="plus" /> Add</.button>
+      </form>
+
+      <div
+        :if={String.trim(@query) != ""}
+        class="mt-2 rounded-[12px] border border-soko-line bg-soko-white p-1"
+      >
+        <button
+          :for={name <- @suggestions}
+          type="button"
+          phx-click="add_category"
+          phx-value-name={name}
+          class="flex h-9 w-full items-center justify-between rounded-lg px-2 text-left text-sm hover:bg-soko-hover"
+        >
+          {name} <span class="soko-mono text-soko-ink-3">Suggested</span>
+        </button>
+        <button
+          type="submit"
+          form="shop-categories"
+          class="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-sm font-medium text-soko-forest hover:bg-soko-hover"
+        >
+          <.icon name="plus" class="h-4 w-4" /> Add “{String.trim(@query)}” as a new category
+        </button>
+      </div>
+
+      <p class="soko-mono mt-4 text-soko-ink-3">Your categories · {length(@categories)}</p>
+      <div class="mt-2 flex flex-wrap gap-2">
+        <span
+          :for={name <- @categories}
+          class="inline-flex h-7 items-center gap-1.5 rounded-full bg-soko-stage pl-3 pr-2 text-sm font-medium"
+        >
+          {name}
+          <button
+            type="button"
+            phx-click="remove_category"
+            phx-value-name={name}
+            aria-label={"Remove #{name}"}
+            class="grid h-4 w-4 place-items-center text-soko-ink-2 hover:text-soko-danger"
+          >
+            <.icon name="x" class="h-3 w-3" />
+          </button>
+        </span>
+        <span :if={@categories == []} class="text-sm text-soko-ink-2">
+          No categories yet. Search the list or type your own.
+        </span>
+      </div>
+    </div>
+    """
+  end
+
+  attr :fields, :list, required: true
+
+  defp fields_panel(assigns) do
+    ~H"""
+    <div class="max-w-[640px] rounded-soko-14 border border-soko-line bg-soko-white p-4">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h2 class="soko-section-title">Fields</h2>
+          <p class="soko-section-text">
+            Every product has a name, category, description, price, photo and status. Add fields for anything else buyers ask about.
+          </p>
+        </div>
+        <.button type="button" tone="secondary" size="sm" phx-click="new_field">
+          <.icon name="plus" /> Add field
+        </.button>
+      </div>
+
+      <div class="mt-4 overflow-hidden rounded-[12px] border border-soko-line">
+        <div
+          :for={field <- @fields}
+          class="flex items-center gap-3 border-b border-soko-divider px-4 py-3 last:border-b-0"
+        >
+          <div class="min-w-0 flex-1">
+            <p class="text-sm font-medium">{field.label}</p>
+            <p :if={field.help_text} class="truncate text-xs text-soko-ink-2">{field.help_text}</p>
+          </div>
+          <.badge tone="neutral">{humanize_field_type(field.field_type)}</.badge>
+          <.badge :if={field.required} tone="waiting">Required</.badge>
+          <.icon_button
+            icon="pencil-simple"
+            phx-click="edit_field"
+            phx-value-id={field.id}
+            aria-label={"Edit #{field.label}"}
+          />
+          <.icon_button
+            icon="trash"
+            phx-click="confirm_delete"
+            phx-value-kind="field"
+            phx-value-id={field.id}
+            aria-label={"Remove #{field.label}"}
+          />
+        </div>
+        <p :if={@fields == []} class="px-4 py-6 text-center text-sm text-soko-ink-2">
+          No extra fields yet.
+        </p>
+      </div>
+    </div>
+    """
+  end
+
+  defp humanize_field_type("image_url"), do: "Image link"
+  defp humanize_field_type("url"), do: "Link"
+  defp humanize_field_type("boolean"), do: "Yes or no"
+  defp humanize_field_type("textarea"), do: "Long text"
+  defp humanize_field_type(type) when is_binary(type), do: String.capitalize(type)
+  defp humanize_field_type(_type), do: "Text"
+
+  # --- cta rules ------------------------------------------------------------
 
   defp cta_step(assigns) do
     ~H"""
-    <div class="space-y-6">
-      <div class="flex items-start justify-between gap-4">
-        <div>
-          <h3 class="text-xl font-semibold text-n900">Intent Parsing Call-to-Actions</h3>
-          <p class="mt-1 text-sm text-n400">
-            Direct the AI assistant to provide interactive links or triggers based on user queries.
-          </p>
-        </div>
-        <div :if={@cta_rules != []} class="flex shrink-0 items-center gap-2">
-          <.recommend_button recommending={@recommending} variant="secondary" />
-          <button
-            type="button"
-            phx-click="open_add_rule"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-primary bg-primary px-3 py-1.5 text-sm font-medium text-n50 transition hover:opacity-90"
-          >
-            <.icon name="hero-plus-mini" class="h-4 w-4" /> Add rule
-          </button>
-        </div>
-      </div>
+    <div class="flex max-w-[880px] flex-col gap-4">
+      <p class="text-sm text-soko-ink-2">
+        Tell Sokochat which next step to offer when a buyer asks, like a call, a map pin or a link.
+      </p>
 
       <.cta_suggestions :if={@cta_suggestions != []} suggestions={@cta_suggestions} />
 
-      <.empty_state
+      <div
         :if={@cta_rules == [] and @cta_suggestions == []}
-        icon="hero-bolt"
-        title="No Custom Response Rules Established"
-        body="Tell the assistant which call-to-action to attach when a buyer asks for the next step — price, location, or how to order. Or let AI suggest rules from your products."
+        class="grid min-h-[50vh] place-items-center"
       >
-        <div class="flex flex-wrap items-center justify-center gap-2">
-          <.recommend_button recommending={@recommending} variant="primary" />
-          <button
-            type="button"
-            phx-click="open_add_rule"
-            class="inline-flex items-center gap-2 rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:border-primary"
-          >
-            <.icon name="hero-plus-mini" class="h-4 w-4" /> Add manually
-          </button>
-        </div>
-      </.empty_state>
-
-      <div :if={@cta_rules != []} class="space-y-4">
-        <div
-          :for={rule <- @cta_rules}
-          id={"cta-rule-#{rule.id}"}
-          class="group rounded-lg border border-n300 bg-n50 p-5 transition-all duration-300 hover:border-primary/40 hover:shadow-[0_4px_16px_rgba(15,156,92,0.04)]"
+        <.empty
+          icon="cursor-click"
+          title="No rules yet"
+          text="Add a rule for each thing buyers ask for, or let Sokochat suggest rules from your products."
         >
-          <div class="flex flex-col justify-between gap-4 md:flex-row md:items-center">
-            <div class="flex items-start gap-3.5">
-              <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary text-n50 shadow-sm shadow-primary/20">
-                <.icon name={cta_icon(rule.cta_type)} class="h-5 w-5" />
-              </div>
-              <div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-xs font-semibold uppercase tracking-wider text-n400">
-                    Rule #{rule.priority}
-                  </span>
-                  <span class="inline-flex items-center rounded-md border border-primary/10 bg-primary-light px-2 py-0.5 text-xs font-medium text-primary">
-                    {humanize_cta_type(rule.cta_type)}
-                  </span>
-                </div>
-                <h4 class="mt-0.5 text-base font-semibold text-n900">{rule.trigger_description}</h4>
-              </div>
-            </div>
-
-            <div class="flex items-center justify-between gap-6 border-t border-n200 pt-3 md:justify-end md:border-t-0 md:pt-0">
-              <div class="md:text-right">
-                <span class="block text-[11px] font-bold uppercase tracking-wider text-n400">
-                  Payload
-                </span>
-                <span class="mt-0.5 block truncate rounded border border-n300 bg-n200 px-2 py-1 font-mono text-sm text-n800 md:max-w-[220px]">
-                  {payload_summary(rule)}
-                </span>
-              </div>
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  phx-click="edit_rule"
-                  phx-value-id={rule.id}
-                  class="rounded-md p-2 text-n500 transition-colors hover:bg-primary-light hover:text-primary"
-                >
-                  <.icon name="hero-pencil-square-mini" class="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  phx-click="delete_rule"
-                  phx-value-id={rule.id}
-                  data-confirm="Delete this CTA rule?"
-                  class="rounded-md p-2 text-n400 transition-colors hover:bg-red-50 hover:text-red-600"
-                >
-                  <.icon name="hero-trash-mini" class="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+          <:actions>
+            <.recommend_button recommending={@recommending} tone="primary" />
+            <.button type="button" tone="secondary" size="sm" phx-click="open_add_rule">
+              Add manually
+            </.button>
+          </:actions>
+        </.empty>
       </div>
+
+      <.table :if={@cta_rules != []} id="cta-rules" rows={@cta_rules} row_id={&"cta-rule-#{&1.id}"}>
+        <:col :let={rule} label="#">
+          <span class="font-mono text-xs text-soko-ink-3">{rule.priority}</span>
+        </:col>
+        <:col :let={rule} label="When the buyer">
+          <span class="font-medium">{rule.trigger_description}</span>
+        </:col>
+        <:col :let={rule} label="Action">
+          <span class="inline-flex items-center gap-2 text-soko-ink-2">
+            <.icon name={cta_icon(rule.cta_type)} class="h-4 w-4" />
+            {humanize_cta_type(rule.cta_type)}
+          </span>
+        </:col>
+        <:col :let={rule} label="Sends">
+          <span class="block max-w-[220px] truncate font-mono text-xs text-soko-ink-2">
+            {payload_summary(rule)}
+          </span>
+        </:col>
+        <:action :let={rule}>
+          <.icon_button
+            icon="pencil-simple"
+            phx-click="edit_rule"
+            phx-value-id={rule.id}
+            aria-label="Edit rule"
+          />
+          <.icon_button
+            icon="trash"
+            phx-click="confirm_delete"
+            phx-value-kind="rule"
+            phx-value-id={rule.id}
+            aria-label="Delete rule"
+          />
+        </:action>
+      </.table>
     </div>
     """
   end
 
   attr :recommending, :boolean, required: true
-  attr :variant, :string, default: "secondary"
+  attr :tone, :string, default: "secondary"
 
   defp recommend_button(assigns) do
     ~H"""
-    <button
-      type="button"
-      phx-click="recommend_ctas"
-      disabled={@recommending}
-      class={[
-        "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60",
-        (@variant == "primary" && "border border-primary bg-primary text-n50 hover:opacity-90") ||
-          "border border-primary bg-primary-light text-primary hover:bg-primary hover:text-n50"
-      ]}
-    >
+    <.button type="button" tone={@tone} size="sm" phx-click="recommend_ctas" disabled={@recommending}>
       <.icon
-        name={if @recommending, do: "hero-arrow-path-mini", else: "hero-sparkles-mini"}
-        class={"h-4 w-4 #{if @recommending, do: "animate-spin"}"}
+        name={if @recommending, do: "arrow-clockwise", else: "sparkle"}
+        class={@recommending && "animate-spin"}
       />
-      {if @recommending, do: "Generating...", else: "Recommend based on my product"}
-    </button>
+      {if @recommending, do: "Suggesting", else: "Suggest rules"}
+    </.button>
     """
   end
 
@@ -1221,298 +1609,150 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   defp cta_suggestions(assigns) do
     ~H"""
-    <div class="space-y-3 rounded-lg border border-primary/30 bg-primary-light/30 p-4">
-      <div class="flex items-center gap-2 text-sm font-semibold text-primary">
-        <.icon name="hero-sparkles-mini" class="h-4 w-4" />
-        AI-suggested rules — review and add the ones you want
-      </div>
-      <div
-        :for={{suggestion, index} <- Enum.with_index(@suggestions)}
-        class="flex flex-col gap-3 rounded-lg border border-n300 bg-n50 p-4 sm:flex-row sm:items-center sm:justify-between"
-      >
-        <div class="flex items-start gap-3">
-          <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary-light text-primary">
+    <div class="flex flex-col gap-2">
+      <p class="soko-mono text-soko-ink-3">Suggested · review and add the ones you want</p>
+      <div class="overflow-hidden rounded-soko-14 border border-soko-line bg-soko-white">
+        <div
+          :for={{suggestion, index} <- Enum.with_index(@suggestions)}
+          class="flex items-center gap-3 border-b border-soko-divider px-4 py-3 last:border-b-0"
+        >
+          <span class="grid h-9 w-9 flex-none place-items-center rounded-[10px] bg-soko-stage text-soko-forest">
             <.icon name={cta_icon(suggestion["cta_type"])} class="h-4 w-4" />
-          </div>
-          <div class="min-w-0">
-            <span class="inline-flex items-center rounded-md border border-primary/10 bg-primary-light px-2 py-0.5 text-xs font-medium text-primary">
-              {humanize_cta_type(suggestion["cta_type"])}
-            </span>
-            <h4 class="mt-1 text-sm font-semibold text-n900">{suggestion["trigger_description"]}</h4>
-            <p class="mt-0.5 truncate font-mono text-xs text-n400">
-              {suggestion_summary(suggestion)}
+          </span>
+          <div class="min-w-0 flex-1">
+            <p class="text-sm font-medium">{suggestion["trigger_description"]}</p>
+            <p class="truncate text-xs text-soko-ink-2">
+              {humanize_cta_type(suggestion["cta_type"])} · {suggestion_summary(suggestion)}
             </p>
           </div>
-        </div>
-        <div class="flex shrink-0 items-center gap-2">
-          <button
+          <.button
             type="button"
+            tone="secondary"
+            size="sm"
             phx-click="add_suggestion"
             phx-value-index={index}
-            class="inline-flex items-center gap-1.5 rounded-lg border border-primary bg-primary px-3 py-1.5 text-sm font-medium text-n50 transition hover:opacity-90"
           >
-            <.icon name="hero-plus-mini" class="h-4 w-4" /> Add
-          </button>
-          <button
-            type="button"
+            <.icon name="plus" /> Add
+          </.button>
+          <.icon_button
+            icon="x"
             phx-click="dismiss_suggestion"
             phx-value-index={index}
-            class="rounded-md p-2 text-n400 transition hover:bg-n200 hover:text-n900"
             aria-label="Dismiss suggestion"
-          >
-            <.icon name="hero-x-mark-mini" class="h-4 w-4" />
-          </button>
+          />
         </div>
       </div>
     </div>
     """
   end
 
-  # --- step 4: meta -------------------------------------------------------
+  # --- meta -------------------------------------------------------------------
 
   defp meta_step(assigns) do
     ~H"""
-    <div class="space-y-6">
-      <div>
-        <h3 class="text-xl font-semibold text-n900">Meta Verification Pipeline</h3>
-        <p class="mt-1 text-sm text-n400">
-          Connect this workspace to the WhatsApp Business Platform. Save your Cloud API
-          credentials, then point Meta's webhook at the URL below to go live.
-        </p>
-      </div>
-
-      <div
-        :if={@meta_configured}
-        class="flex items-start gap-4 rounded-lg border border-primary/20 bg-primary-light/60 p-4"
+    <div class="flex max-w-[880px] flex-col">
+      <.section
+        title="Meta Verification Pipeline"
+        text="Connect this shop to WhatsApp with its own number, or join the shared line so several shops use one number."
       >
-        <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary-light text-primary">
-          <.icon name="hero-shield-check-mini" class="h-5 w-5" />
-        </div>
-        <div>
-          <h4 class="text-sm font-semibold text-n900">Pre-Live Stage Validated</h4>
-          <p class="mt-0.5 text-xs leading-relaxed text-n400">
-            Your catalog and message parser are live. Secure token pipelines to operate over
-            production WhatsApp.
+        <.banner :if={@meta_configured}>
+          <p class="font-medium">Pre-Live Stage Validated</p>
+          <p class="text-soko-ink-2">
+            Your catalogue and replies are ready. Add your Meta details to go live on your own number.
           </p>
-        </div>
-      </div>
+        </.banner>
+        <.link navigate={~p"/shared-line"} class="soko-link text-sm">Manage the shared line</.link>
+      </.section>
 
-      <div
-        :for={alert <- meta_alerts(@connection, @data_ingestion_configured, @cta_rules_configured)}
-        role="alert"
-        class={[
-          "flex items-start gap-2 rounded-lg border border-l-4 px-4 py-3 text-[13px]",
-          alert_classes(alert.tone)
-        ]}
+      <.section
+        :if={@shared_line && @shared_line.id}
+        title="Use the shared line"
+        text="Buyers open a prefilled wa.me link and land in this shop."
       >
-        <.icon name={alert_icon(alert.tone)} class="mt-0.5 h-4 w-4 flex-none" />
-        <div class="space-y-1">
-          <p class="font-semibold">{alert.title}</p>
+        <div :if={is_nil(@workspace.shared_line_id)} class="flex items-end gap-2">
+          <form phx-change="update_shop_code" class="min-w-0 flex-1">
+            <.input type="text" name="shop_code" id="shop-code" value={@shop_code} label="Shop code" />
+          </form>
+          <.button type="button" phx-click="join_shared_line">Join shared line</.button>
+        </div>
+
+        <div :if={@workspace.shared_line_id} class="flex flex-col gap-3">
+          <p class="text-sm">
+            Joined as <span class="font-mono text-xs">[shop:{@workspace.shop_code}]</span>
+          </p>
+          <.copy_field :if={@wa_me_url} id="shop-wa-me" label="Buyer link" value={@wa_me_url} />
+          <div>
+            <.button type="button" tone="secondary" size="sm" phx-click="leave_shared_line">
+              Leave shared line
+            </.button>
+          </div>
+        </div>
+      </.section>
+
+      <.section
+        :if={is_nil(@workspace.shared_line_id)}
+        title="Your own number"
+        text="The access token is encrypted. Saving new details sets the connection back to pending until the webhook is verified again."
+      >
+        <.banner
+          :for={alert <- meta_alerts(@connection, @data_ingestion_configured, @cta_rules_configured)}
+          tone={banner_tone(alert.tone)}
+        >
+          <p class="font-medium">{alert.title}</p>
           <p>{alert.body}</p>
-        </div>
-      </div>
+        </.banner>
 
-      <div
-        :if={@connection.last_error}
-        role="alert"
-        class="flex items-start gap-2 rounded-lg border border-[#FFCDD2] border-l-4 border-l-red-500 bg-red-50 px-4 py-3 text-[13px] text-n600"
+        <.banner :if={@connection.last_error} tone="danger">{@connection.last_error}</.banner>
+
+        <.simple_form for={@meta_form} phx-change="validate" phx-submit="save">
+          <div class="soko-field-row">
+            <.input field={@meta_form[:phone_number_id]} label="Phone Number ID" required />
+            <.input field={@meta_form[:waba_id]} label="WhatsApp Business Account ID" required />
+          </div>
+          <.input
+            field={@meta_form[:access_token]}
+            type="password"
+            label="Permanent access token"
+            required
+            autocomplete="off"
+          />
+          <:actions>
+            <.button size="sm">Save details</.button>
+          </:actions>
+        </.simple_form>
+      </.section>
+
+      <.section
+        :if={is_nil(@workspace.shared_line_id) and persisted?(@connection)}
+        title="Webhook"
+        text="In your Meta app, open WhatsApp, Configuration, Webhooks. Paste these values and subscribe to messages."
       >
-        <.icon name="hero-exclamation-circle-mini" class="mt-0.5 h-4 w-4 flex-none text-red-500" />
-        <span>{@connection.last_error}</span>
-      </div>
-
-      <.simple_form for={@meta_form} phx-change="validate" phx-submit="save">
-        <div class="grid gap-4 md:grid-cols-2">
-          <.input field={@meta_form[:phone_number_id]} label="Phone Number ID" required />
-          <.input field={@meta_form[:waba_id]} label="WhatsApp Business Account ID" required />
-        </div>
-        <.input
-          field={@meta_form[:access_token]}
-          type="password"
-          label="Meta Permanent API Secret Token"
-          required
-          autocomplete="off"
-        />
-        <p class="-mt-3 text-[13px] text-n400">
-          The access token is encrypted at rest. Saving new credentials resets the connection to
-          <span class="font-medium">pending</span>
-          until the webhook is re-verified.
-        </p>
-
-        <:actions>
-          <.button>Save credentials</.button>
-        </:actions>
-      </.simple_form>
-
-      <div :if={persisted?(@connection)} class="space-y-5 border-t border-n300 pt-6">
-        <div>
-          <h4 class="text-base font-semibold text-n900">Webhook setup</h4>
-          <p class="mt-1 text-sm text-n400">
-            In your Meta app, open WhatsApp → Configuration → Webhooks, paste these values, then
-            subscribe to the <span class="font-medium">messages</span> field.
-          </p>
-        </div>
         <.copy_field
           id="webhook-url"
           label="Callback URL"
           value={webhook_url(@socket, @workspace.slug)}
         />
         <.copy_field id="verify-token" label="Verify token" value={@connection.verify_token} />
-
-        <div class="space-y-3 rounded-lg border border-n300 bg-n100/50 p-4 text-sm">
-          <.checklist_item done={true} label="Credentials saved" />
+        <div class="flex flex-col gap-2 rounded-[12px] border border-soko-line bg-soko-white p-4">
+          <.checklist_item done={true} label="Details saved" />
           <.checklist_item
             done={not is_nil(@connection.webhook_verified_at)}
-            label={"Webhook verified — #{verified_label(@connection.webhook_verified_at)}"}
+            label={"Webhook verified, #{verified_label(@connection.webhook_verified_at)}"}
           />
           <.checklist_item
             done={@connection.status == "active"}
-            label="Connection active and ready to receive messages"
+            label="Connection active and ready for messages"
           />
         </div>
-      </div>
+      </.section>
     </div>
     """
   end
 
-  # --- right playground sidebar -------------------------------------------
-
-  defp playground_panel(assigns) do
-    ~H"""
-    <aside class="flex max-h-[calc(100vh-150px)] w-96 min-w-0 shrink-0 flex-col overflow-hidden border-l border-n300 bg-n50 shadow-[-6px_0_24px_rgba(0,0,0,0.03)]">
-      <div class="flex items-center justify-between border-b border-n200 bg-n100 p-4">
-        <div class="flex min-w-0 items-center gap-3">
-          <div class="relative flex h-6 w-6">
-            <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75">
-            </span>
-            <span class="relative inline-flex h-6 w-6 rounded-full bg-primary"></span>
-          </div>
-          <div class="min-w-0">
-            <p class="truncate text-sm font-semibold text-n900">Whatsapp Simulator</p>
-            <p class="truncate text-xs font-light text-n400">
-              Connected to: {endpoint_label(@endpoint)}
-            </p>
-          </div>
-        </div>
-        <div class="flex items-center gap-1">
-          <button
-            type="button"
-            phx-click="clear_chat"
-            aria-label="Clear chat"
-            title="Clear chat"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-md text-n400 transition hover:bg-n200 hover:text-n900"
-          >
-            <.icon name="hero-trash-mini" class="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-
-      <div
-        id="playground-scroll-region"
-        phx-hook="PlaygroundScroll"
-        data-message-count={MapSet.size(@message_ids)}
-        data-pending={to_string(not is_nil(@pending_user_message) or @assistant_pending)}
-        class="flex-1 space-y-3 overflow-y-auto p-4"
-        style="background-color: #ECE5DD; background-image: radial-gradient(circle, rgba(0,0,0,0.04) 1px, transparent 1px); background-size: 20px 20px;"
-      >
-        <div class="flex justify-start">
-          <div class="relative max-w-[85%] rounded-lg border border-n100 bg-n50 p-3 text-sm text-n800 shadow-sm">
-            <p class="mb-1 text-xs font-medium text-primary">Sokochat System</p>
-            Add products or rules on the left, then type a message here to test live parsing logic.
-          </div>
-        </div>
-
-        <div id="playground-messages" phx-update="stream" class="space-y-2.5">
-          <div :for={{dom_id, message} <- @streams.messages} id={dom_id}>
-            <.message_bubble message={message} assistant_pending={@assistant_pending} />
-          </div>
-        </div>
-
-        <div :if={@pending_user_message} class="mt-2.5 flex justify-end">
-          <div class="max-w-[80%] rounded-[12px_12px_0_12px] bg-primary px-3.5 py-2.5 text-sm text-n50 opacity-80">
-            <p class="whitespace-pre-wrap break-words leading-6">{@pending_user_message.content}</p>
-            <div class="mt-1 flex items-center justify-end gap-2 text-[11px] text-n50/70">
-              <span>Sending...</span>
-            </div>
-          </div>
-        </div>
-
-        <.typing_indicator :if={@assistant_pending} />
-      </div>
-
-      <div class="border-t border-n200 bg-n50 p-4 shadow-[0_-4px_12px_rgba(0,0,0,0.02)]">
-        <.form
-          for={@message_form}
-          as={:playground}
-          phx-submit="send_message"
-          class="relative flex items-center"
-        >
-          <input
-            type="text"
-            name={@message_form[:message].name}
-            id={@message_form[:message].id}
-            value={@message_form[:message].value}
-            placeholder="Type customer text..."
-            autocomplete="off"
-            disabled={@assistant_pending}
-            class="w-full rounded-lg border border-n300 bg-n50 px-4 py-3 pr-12 text-sm text-n800 outline-none transition placeholder:text-n400 focus:border-primary focus:ring-1 focus:ring-primary"
-          />
-          <button
-            type="submit"
-            aria-label="Send message"
-            disabled={@assistant_pending}
-            class="absolute right-2.5 rounded-md p-1.5 text-primary transition hover:bg-primary-light disabled:opacity-50"
-          >
-            <.icon name="hero-paper-airplane-mini" class="h-5 w-5" />
-          </button>
-        </.form>
-      </div>
-    </aside>
-    """
-  end
+  defp banner_tone(:warning), do: "waiting"
+  defp banner_tone(_tone), do: "info"
 
   # --- shared small components --------------------------------------------
-
-  attr :icon, :string, required: true
-  attr :title, :string, required: true
-  attr :body, :string, required: true
-  slot :inner_block, required: true
-
-  defp empty_state(assigns) do
-    ~H"""
-    <div class="rounded-lg border border-dashed border-n300 bg-n100/50 px-4 py-10 text-center">
-      <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-primary-light text-primary">
-        <.icon name={@icon} class="h-6 w-6" />
-      </div>
-      <h3 class="mt-4 text-sm font-semibold text-n900">{@title}</h3>
-      <p class="mx-auto mt-1 max-w-sm text-xs text-n400">{@body}</p>
-      <div class="mt-6">{render_slot(@inner_block)}</div>
-    </div>
-    """
-  end
-
-  attr :tab, :string, required: true
-  attr :active, :string, required: true
-  attr :label, :string, required: true
-  attr :icon, :string, required: true
-
-  defp tab_button(assigns) do
-    ~H"""
-    <button
-      type="button"
-      phx-click="switch_tab"
-      phx-value-tab={@tab}
-      class={[
-        "flex items-center gap-2 border-b-2 px-1 py-3 text-sm font-medium transition",
-        (@active == @tab && "border-primary text-n900") ||
-          "border-transparent text-n400 hover:text-n900"
-      ]}
-    >
-      <.icon name={@icon} class="h-4 w-4" />
-      {@label}
-    </button>
-    """
-  end
 
   attr :source, :string, required: true
   attr :active, :string, required: true
@@ -1521,116 +1761,22 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     assigns = assign(assigns, :is_active, assigns.source == assigns.active)
 
     ~H"""
-    <div
-      :if={@is_active}
-      class="flex items-center gap-2 rounded-lg border border-[#B7EBCF] bg-[#E8FFF3] px-4 py-2.5 text-[13px] font-medium text-primary"
-    >
-      <.icon name="hero-check-badge-mini" class="h-4 w-4 flex-none" />
-      <span>Active AI source — the assistant reads this data.</span>
-    </div>
-    <div
-      :if={not @is_active}
-      class="flex items-center justify-between gap-3 rounded-lg border border-n300 bg-n100 px-4 py-2.5 text-[13px] text-n500"
-    >
-      <span class="flex items-center gap-2">
-        <.icon name="hero-eye-slash-mini" class="h-4 w-4 flex-none" />
-        Not the active source — the AI ignores this data right now.
-      </span>
-      <button
+    <span :if={@is_active} class="inline-flex items-center gap-2 text-xs text-soko-ink-2">
+      <.badge>AI source</.badge>
+      Sokochat answers from this
+    </span>
+    <span :if={not @is_active} class="inline-flex items-center gap-2 text-xs text-soko-ink-2">
+      <.badge tone="neutral">Not in use</.badge>
+      <.button
         type="button"
+        tone="secondary"
+        size="sm"
         phx-click="set_data_source"
         phx-value-source={@source}
-        class="inline-flex flex-none items-center gap-1.5 rounded-md border border-primary bg-primary px-3 py-1.5 text-xs font-semibold text-n50 transition hover:opacity-90"
       >
-        <.icon name="hero-bolt-mini" class="h-3.5 w-3.5" /> Set as AI source
-      </button>
-    </div>
-    """
-  end
-
-  attr :id, :string, required: true
-  attr :label, :string, required: true
-  attr :value, :string, required: true
-
-  defp copy_field(assigns) do
-    ~H"""
-    <div>
-      <label class="block text-sm font-medium text-n900">{@label}</label>
-      <div class="mt-1.5 flex items-center gap-2">
-        <input
-          id={@id}
-          type="text"
-          readonly
-          value={@value}
-          class="w-full rounded-lg border border-n300 bg-n200 px-3 py-2 font-mono text-[13px] text-n900"
-        />
-        <button
-          id={"copy-#{@id}"}
-          type="button"
-          phx-hook="ClipboardCopy"
-          data-copy={@value}
-          class="inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border border-n300 bg-n50 px-3 text-sm font-medium text-n900 transition hover:bg-n200"
-          title="Copy to clipboard"
-        >
-          <.icon name="hero-document-duplicate-mini" class="h-4 w-4" /> Copy
-        </button>
-      </div>
-    </div>
-    """
-  end
-
-  attr :done, :boolean, required: true
-  attr :label, :string, required: true
-
-  defp checklist_item(assigns) do
-    ~H"""
-    <div class="flex items-center gap-2.5">
-      <.icon :if={@done} name="hero-check-circle-mini" class="h-5 w-5 flex-none text-primary" />
-      <.icon :if={not @done} name="hero-minus-circle-mini" class="h-5 w-5 flex-none text-n500" />
-      <span class={if @done, do: "text-n900", else: "text-n400"}>{@label}</span>
-    </div>
-    """
-  end
-
-  attr :title, :string, required: true
-  attr :subtitle, :string, default: nil
-  attr :width, :string, default: "max-w-lg"
-  slot :inner_block, required: true
-
-  defp modal_shell(assigns) do
-    ~H"""
-    <div class="fixed inset-0 z-50" phx-window-keydown="close_modal" phx-key="escape">
-      <div
-        class="fixed inset-0 bg-n900/40 transition-opacity"
-        phx-click="close_modal"
-        aria-hidden="true"
-      >
-      </div>
-      <div class="fixed inset-0 overflow-y-auto p-4 sm:p-6 lg:py-10">
-        <div class="flex min-h-full items-start justify-center">
-          <div class={[
-            "relative w-full rounded-2xl border border-n300 bg-n50 shadow-[0_20px_60px_rgba(0,0,0,0.18)]",
-            @width
-          ]}>
-            <div class="flex items-start justify-between gap-4 border-b border-n300 px-6 py-5">
-              <div class="space-y-1">
-                <h2 class="text-lg font-semibold text-n900">{@title}</h2>
-                <p :if={@subtitle} class="text-sm leading-6 text-n400">{@subtitle}</p>
-              </div>
-              <button
-                type="button"
-                phx-click="close_modal"
-                class="-m-2 flex-none rounded-full p-2 text-n400 transition hover:bg-n200 hover:text-n900"
-                aria-label="Close"
-              >
-                <.icon name="hero-x-mark-mini" class="h-5 w-5" />
-              </button>
-            </div>
-            <div class="px-6 py-5">{render_slot(@inner_block)}</div>
-          </div>
-        </div>
-      </div>
-    </div>
+        Use as AI source
+      </.button>
+    </span>
     """
   end
 
@@ -1638,41 +1784,36 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   defp catalog_model_modal(assigns) do
     ~H"""
-    <.modal_shell title="Catalog model" subtitle="Define the reusable schema for this shop.">
+    <.modal id="catalog-model" title="Catalogue" text="Tell Sokochat what your catalogue holds.">
       <.simple_form for={@catalog_form} phx-change="validate_model" phx-submit="save_model">
-        <.input field={@catalog_form[:name]} label="Model name" required />
+        <.input field={@catalog_form[:name]} label="Catalogue name" required />
         <.input
           field={@catalog_form[:entity_label]}
-          label="Item label"
+          label="You sell"
           placeholder="product, service, menu item"
           required
         />
         <.input
           field={@catalog_form[:context_notes]}
           type="textarea"
-          label="Context notes"
-          placeholder="Tell the AI what the catalog means and how to read it."
+          label="Notes for Sokochat"
+          placeholder="How to read the catalogue, like sizes are EU and prices are per pair."
         />
         <:actions>
-          <button
-            type="button"
-            phx-click="close_modal"
-            class="inline-flex items-center justify-center rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:bg-n200"
-          >
-            Cancel
-          </button>
-          <.button>Save model</.button>
+          <.button type="button" tone="secondary" phx-click="close_modal">Cancel</.button>
+          <.button>Save catalogue</.button>
         </:actions>
       </.simple_form>
-    </.modal_shell>
+    </.modal>
     """
   end
 
   defp field_modal(assigns) do
     ~H"""
-    <.modal_shell
+    <.modal
+      id="field-modal"
       title={if @selected_field, do: "Edit field", else: "Add field"}
-      subtitle="Stored on the item metadata and included in the AI context."
+      text="Saved on each product and included in replies."
     >
       <.simple_form for={@field_form} phx-change="validate_field" phx-submit="save_field">
         <input type="hidden" name="field[id]" value={(@selected_field && @selected_field.id) || ""} />
@@ -1685,158 +1826,255 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
         <.input
           field={@field_form[:field_type]}
           type="select"
-          label="Field type"
+          label="Type"
           options={[
             {"Text", "text"},
-            {"Textarea", "textarea"},
+            {"Long text", "textarea"},
             {"Number", "number"},
-            {"URL", "url"},
-            {"Image URL", "image_url"},
-            {"Boolean", "boolean"},
+            {"Link", "url"},
+            {"Image link", "image_url"},
+            {"Yes or no", "boolean"},
             {"JSON", "json"}
           ]}
         />
-        <.input field={@field_form[:required]} type="checkbox" label="Required field" />
+        <.input field={@field_form[:required]} type="checkbox" label="Required" />
         <.input
           field={@field_form[:help_text]}
           type="textarea"
           label="Help text"
-          placeholder="Optional guidance for the shop owner"
+          rows="2"
+          placeholder="Shown under the field when you add a product"
         />
         <:actions>
-          <button
-            type="button"
-            phx-click="close_modal"
-            class="inline-flex items-center justify-center rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:bg-n200"
-          >
-            Cancel
-          </button>
-          <.button>{if @selected_field, do: "Update field", else: "Add field"}</.button>
+          <.button type="button" tone="secondary" phx-click="close_modal">Cancel</.button>
+          <.button>{if @selected_field, do: "Save field", else: "Add field"}</.button>
         </:actions>
       </.simple_form>
-    </.modal_shell>
+    </.modal>
     """
   end
 
-  defp item_modal(assigns) do
+  attr :confirming, :map, required: true
+
+  defp confirm_delete_modal(assigns) do
     ~H"""
-    <.modal_shell
-      width="max-w-2xl"
-      title={if @selected_item, do: "Edit item", else: "New item"}
-      subtitle="Custom fields are saved separately and included in the AI context."
+    <.modal
+      id="confirm-delete"
+      tone="danger"
+      size="sm"
+      title={@confirming.title}
+      text={@confirming.text}
     >
-      <.simple_form for={@item_form} phx-change="validate_item" phx-submit="save_item" multipart>
-        <input type="hidden" name="item[id]" value={(@selected_item && @selected_item.id) || ""} />
-        <div class="grid gap-4 sm:grid-cols-2">
-          <.input field={@item_form[:title]} label="Title" required />
-          <.input field={@item_form[:price]} type="number" step="any" label="Price" />
-          <.input field={@item_form[:currency]} label="Currency" placeholder="KES, USD, etc." />
-          <.input field={@item_form[:url]} type="url" label="URL" />
-          <.input
-            field={@item_form[:status]}
-            type="select"
-            label="Status"
-            options={[{"Active", "active"}, {"Draft", "draft"}, {"Archived", "archived"}]}
-          />
-        </div>
-
-        <div class="mt-4 space-y-4 rounded-2xl border border-dashed border-n300 bg-n50/50 p-4">
-          <div>
-            <h3 class="text-sm font-semibold text-n900">Image</h3>
-            <p class="text-xs leading-5 text-n400">
-              Upload a JPG, PNG, GIF, or WEBP file, or paste an image URL below.
-            </p>
-          </div>
-          <div class="rounded-xl border border-n300 bg-white px-4 py-3">
-            <.live_file_input
-              upload={@uploads.item_image}
-              class="block w-full cursor-pointer text-sm text-n600 file:mr-4 file:rounded-full file:border-0 file:bg-primary-light file:px-4 file:py-2 file:text-sm file:font-medium file:text-primary hover:file:bg-primary hover:file:text-n50"
-            />
-          </div>
-          <.input
-            field={@item_form[:image_url]}
-            type="url"
-            label="Image URL"
-            placeholder="https://example.com/image.jpg"
-          />
-        </div>
-
-        <.input field={@item_form[:description]} type="textarea" label="Description" class="mt-4" />
-
-        <div
-          :if={@custom_fields != []}
-          class="mt-6 space-y-4 rounded-2xl border border-dashed border-n300 bg-n50/50 p-4"
+      <:actions>
+        <.button type="button" tone="secondary" phx-click="close_modal">Cancel</.button>
+        <.button
+          type="button"
+          tone="danger"
+          phx-click={@confirming.event}
+          phx-value-id={@confirming.id}
         >
-          <div>
-            <h3 class="text-sm font-semibold text-n900">Custom fields</h3>
-            <p class="text-xs leading-5 text-n400">
-              These come from the model definition and are stored in the item metadata.
-            </p>
+          <.icon name="trash" /> {@confirming.label}
+        </.button>
+      </:actions>
+    </.modal>
+    """
+  end
+
+  defp confirmation("item", id, assigns) do
+    item = Catalogs.get_item!(assigns.catalog.id, normalize_id(id))
+
+    %{
+      event: "delete_item",
+      id: item.id,
+      title: "Delete #{item.title}?",
+      text:
+        "Sokochat stops offering it to buyers. Its photos and prices are removed. You can't undo this.",
+      label: "Delete product"
+    }
+  end
+
+  defp confirmation("field", id, assigns) do
+    field = Catalogs.get_field!(assigns.catalog.id, normalize_id(id))
+
+    %{
+      event: "delete_field",
+      id: field.id,
+      title: "Remove #{field.label}?",
+      text: "It comes off every product, along with what you saved in it. You can't undo this.",
+      label: "Remove field"
+    }
+  end
+
+  defp confirmation("rule", id, assigns) do
+    rule = CTARules.get_cta_rule!(id, assigns.workspace.id)
+
+    %{
+      event: "delete_rule",
+      id: rule.id,
+      title: "Delete this rule?",
+      text: "Sokochat stops offering this next step when buyers ask: #{rule.trigger_description}",
+      label: "Delete rule"
+    }
+  end
+
+  defp item_modal(assigns) do
+    assigns = assign(assigns, :can_save, product_can_save?(assigns))
+
+    ~H"""
+    <.modal
+      id="item-modal"
+      size="lg"
+      title={if @selected_item, do: "Edit product", else: "New product"}
+      text="Name, one cover photo and a price for each variant in KES. A variant can have its own photo."
+    >
+      <.form
+        for={@item_form}
+        phx-change="validate_item"
+        phx-submit="save_item"
+        phx-debounce="200"
+        multipart
+        class="soko-form"
+      >
+        <input type="hidden" name="item[id]" value={(@selected_item && @selected_item.id) || ""} />
+        <input type="hidden" name="item[status]" value="active" />
+        <.input field={@item_form[:title]} label="Name" placeholder="Nike Shox" required />
+        <.select_menu
+          id="item-category"
+          name="item[category]"
+          label="Category"
+          prompt="Select a category"
+          options={category_options(@catalog, @category_draft)}
+          value={@category_draft}
+          hint={Catalogs.shop_categories(@catalog) == [] && "Add categories on Products first."}
+        />
+        <.input field={@item_form[:description]} type="textarea" label="Description" rows="3" />
+
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <p class="soko-label">Variants</p>
+              <p class="soko-hint">
+                At least one, like a size or colour. Add a photo when that one looks different. Prices in KES.
+              </p>
+            </div>
+            <.button
+              type="button"
+              tone="secondary"
+              size="sm"
+              phx-click="add_variant"
+              disabled={length(@variant_drafts) >= 4}
+            >
+              <.icon name="plus" /> Add variant
+            </.button>
           </div>
-          <div class="grid gap-4 sm:grid-cols-2">
-            <.custom_field :for={field <- @custom_fields} field={field} values={@item_values} />
+          <.variant_row
+            :for={{slot, index} <- Enum.with_index(@variant_drafts)}
+            slot={slot}
+            index={index}
+            uploads={@uploads}
+            only={length(@variant_drafts) == 1}
+          />
+        </div>
+
+        <div :if={@details_open} class="form-reveal flex flex-col gap-4">
+          <div class="soko-field-row">
+            <div class="flex flex-col gap-2">
+              <p class="soko-label">Cover image</p>
+              <img
+                :if={@selected_item && @selected_item.image_url}
+                src={@selected_item.image_url}
+                alt=""
+                class="soko-thumb h-16 w-16"
+              />
+              <div class="soko-box">
+                <.live_file_input upload={@uploads.cover} class="soko-control" />
+              </div>
+              <p class="soko-hint">JPG, PNG or WEBP.</p>
+            </div>
+            <div class="flex flex-col gap-2">
+              <p class="soko-label">More photos</p>
+              <div :if={extra_images(@selected_item) != []} class="flex flex-wrap gap-2">
+                <img
+                  :for={url <- extra_images(@selected_item)}
+                  src={url}
+                  alt=""
+                  class="soko-thumb h-16 w-16"
+                />
+              </div>
+              <div class="soko-box">
+                <.live_file_input upload={@uploads.extras} class="soko-control" />
+              </div>
+              <p class="soko-hint">Optional. Up to four.</p>
+            </div>
+          </div>
+
+          <div :if={@custom_fields != []} class="flex flex-col gap-3">
+            <div>
+              <p class="soko-label">More details</p>
+              <p class="soko-hint">Saved with the product and used in replies.</p>
+            </div>
+            <div class="soko-field-row">
+              <.custom_field :for={field <- @custom_fields} field={field} values={@item_values} />
+            </div>
           </div>
         </div>
 
-        <:actions>
-          <button
-            type="button"
-            phx-click="close_modal"
-            class="inline-flex items-center justify-center rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:bg-n200"
-          >
-            Cancel
-          </button>
-          <.button>{if @selected_item, do: "Update item", else: "Add item"}</.button>
-        </:actions>
-      </.simple_form>
-    </.modal_shell>
+        <div class="soko-form-actions">
+          <.button type="button" tone="secondary" phx-click="close_modal">Cancel</.button>
+          <.button disabled={not @can_save}>
+            {if @selected_item, do: "Save product", else: "Add product"}
+          </.button>
+        </div>
+      </.form>
+    </.modal>
     """
   end
 
   defp cta_rule_modal(assigns) do
     ~H"""
-    <.modal_shell
-      width="max-w-2xl"
-      title={if @editing_rule, do: "Edit CTA rule", else: "Add CTA rule"}
-      subtitle="Focus each rule on one buyer intent so the assistant can pick the first matching action."
+    <.modal
+      id="cta-rule"
+      size="lg"
+      title={if @editing_rule, do: "Edit rule", else: "Add rule"}
+      text="One buyer request per rule. Sokochat uses the first rule that matches."
     >
       <.simple_form for={@cta_form} phx-change="validate_rule" phx-submit="save_rule">
         <.input
           field={@cta_form[:trigger_description]}
           type="textarea"
-          label="Trigger description"
-          placeholder="When the buyer asks about price or wants to buy"
+          label="When the buyer"
+          rows="2"
+          placeholder="asks about price or wants to buy"
           required
         />
-        <.input
-          field={@cta_form[:cta_type]}
-          type="select"
-          label="CTA type"
-          options={RuleForm.cta_type_options()}
-        />
-        <.input field={@cta_form[:priority]} type="number" label="Priority" min="1" required />
+        <div class="soko-field-row">
+          <.input
+            field={@cta_form[:cta_type]}
+            type="select"
+            label="Action"
+            options={RuleForm.cta_type_options()}
+          />
+          <.input field={@cta_form[:priority]} type="number" label="Order" min="1" required />
+        </div>
 
         <%= case @cta_form[:cta_type].value do %>
           <% "website" -> %>
             <.input
               field={@cta_form[:url]}
-              label="Website URL"
-              placeholder="https://example.com/checkout"
+              label="Website link"
+              placeholder="https://sokoshoes.co.ke/checkout"
             />
           <% "phone" -> %>
-            <.input field={@cta_form[:phone_number]} label="Phone number" placeholder="+254700000000" />
+            <.input field={@cta_form[:phone_number]} label="Phone" placeholder="+254 712 345 678" />
           <% "whatsapp" -> %>
             <.input
               field={@cta_form[:whatsapp_number]}
               label="WhatsApp number"
-              placeholder="+254700000000"
+              placeholder="+254 712 345 678"
             />
           <% "reply_buttons" -> %>
-            <div class="space-y-4 rounded-lg border border-n300 bg-n200 p-4">
-              <div>
-                <h3 class="text-sm font-semibold text-n900">Reply button labels</h3>
-                <p class="text-sm text-n400">Add up to three button labels.</p>
-              </div>
+            <div class="flex flex-col gap-3 rounded-[12px] border border-soko-line bg-soko-white p-4">
+              <p class="soko-label">Reply buttons <span class="soko-hint">Up to three.</span></p>
               <.input
                 :for={field_name <- RuleForm.button_fields()}
                 field={@cta_form[field_name]}
@@ -1844,17 +2082,11 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
               />
             </div>
           <% "list_message" -> %>
-            <div class="space-y-4 rounded-lg border border-n300 bg-n200 p-4">
-              <div>
-                <h3 class="text-sm font-semibold text-n900">List items</h3>
-                <p class="text-sm text-n400">
-                  Only rows with both a title and description are saved.
-                </p>
-              </div>
-              <div
-                :for={index <- RuleForm.list_item_indexes()}
-                class="grid gap-3 rounded-lg border border-n300 bg-n50 p-4 sm:grid-cols-2"
-              >
+            <div class="flex flex-col gap-3 rounded-[12px] border border-soko-line bg-soko-white p-4">
+              <p class="soko-label">
+                List items <span class="soko-hint">Rows need a title and a description.</span>
+              </p>
+              <div :for={index <- RuleForm.list_item_indexes()} class="soko-field-row">
                 <.input
                   field={@cta_form[String.to_atom("list_item_#{index}_title")]}
                   label={"Item #{index} title"}
@@ -1866,7 +2098,7 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
               </div>
             </div>
           <% "location" -> %>
-            <div class="grid gap-4 sm:grid-cols-2">
+            <div class="soko-field-row">
               <.input field={@cta_form[:location_latitude]} type="number" step="any" label="Latitude" />
               <.input
                 field={@cta_form[:location_longitude]}
@@ -1881,24 +2113,18 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
             <.input
               field={@cta_form[:custom_template]}
               type="textarea"
-              label="Custom template"
-              placeholder="Share the showroom map and invite the buyer to pick a visit time."
+              label="Message"
+              placeholder="Share the shop map and ask the buyer when they'd like to visit."
             />
           <% _ -> %>
         <% end %>
 
         <:actions>
-          <button
-            type="button"
-            phx-click="close_modal"
-            class="inline-flex items-center justify-center rounded-lg border border-n300 bg-n50 px-4 py-2 text-sm font-medium text-n800 transition hover:bg-n200"
-          >
-            Cancel
-          </button>
-          <.button>{if @editing_rule, do: "Save changes", else: "Create rule"}</.button>
+          <.button type="button" tone="secondary" phx-click="close_modal">Cancel</.button>
+          <.button>{if @editing_rule, do: "Save rule", else: "Add rule"}</.button>
         </:actions>
       </.simple_form>
-    </.modal_shell>
+    </.modal>
     """
   end
 
@@ -1906,54 +2132,37 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
   attr :values, :map, required: true
 
   defp custom_field(assigns) do
+    assigns = assign(assigns, :name, "item[metadata][#{assigns.field.key}]")
+
     ~H"""
-    <div class="space-y-1.5">
-      <label class="block text-sm font-medium text-n900">{@field.label}</label>
-      <%= case @field.field_type do %>
-        <% "textarea" -> %>
-          <textarea
-            name={"item[metadata][#{@field.key}]"}
-            class="min-h-[110px] w-full rounded-lg border border-n300 bg-n50 px-3 py-2 text-sm text-n900 shadow-sm outline-none transition focus:border-primary"
-          ><%= Map.get(@values, @field.key, "") %></textarea>
-        <% "boolean" -> %>
-          <input type="hidden" name={"item[metadata][#{@field.key}]"} value="false" />
-          <label class="inline-flex items-center gap-2 text-sm text-n400">
-            <input
-              type="checkbox"
-              name={"item[metadata][#{@field.key}]"}
-              value="true"
-              checked={truthy?(Map.get(@values, @field.key))}
-              class="h-4 w-4 rounded border-n300 text-primary focus:ring-primary"
-            />
-            <span>Enabled</span>
-          </label>
-        <% "number" -> %>
-          <input
-            type="number"
-            step="any"
-            name={"item[metadata][#{@field.key}]"}
-            value={Map.get(@values, @field.key, "")}
-            class="w-full rounded-lg border border-n300 bg-n50 px-3 py-2 text-sm text-n900 shadow-sm outline-none transition focus:border-primary"
-          />
-        <% type when type in ["url", "image_url"] -> %>
-          <input
-            type="url"
-            name={"item[metadata][#{@field.key}]"}
-            value={Map.get(@values, @field.key, "")}
-            class="w-full rounded-lg border border-n300 bg-n50 px-3 py-2 text-sm text-n900 shadow-sm outline-none transition focus:border-primary"
-          />
-        <% _ -> %>
-          <input
-            type="text"
-            name={"item[metadata][#{@field.key}]"}
-            value={Map.get(@values, @field.key, "")}
-            class="w-full rounded-lg border border-n300 bg-n50 px-3 py-2 text-sm text-n900 shadow-sm outline-none transition focus:border-primary"
-          />
-      <% end %>
-      <p :if={@field.help_text} class="text-xs leading-5 text-n400">{@field.help_text}</p>
-    </div>
+    <%= case @field.field_type do %>
+      <% "boolean" -> %>
+        <.input
+          type="checkbox"
+          id={"meta-#{@field.key}"}
+          name={@name}
+          label={@field.label}
+          checked={truthy?(Map.get(@values, @field.key))}
+        />
+      <% type -> %>
+        <.input
+          type={custom_input_type(type)}
+          id={"meta-#{@field.key}"}
+          name={@name}
+          label={@field.label}
+          hint={@field.help_text}
+          value={Map.get(@values, @field.key, "")}
+          required={@field.required}
+          step={type == "number" && "any"}
+        />
+    <% end %>
     """
   end
+
+  defp custom_input_type("textarea"), do: "textarea"
+  defp custom_input_type("number"), do: "number"
+  defp custom_input_type(type) when type in ["url", "image_url"], do: "url"
+  defp custom_input_type(_type), do: "text"
 
   # ========================================================================
   # state loading
@@ -1961,13 +2170,21 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   defp load_workspace(socket, workspace) do
     endpoint = Endpoints.get_endpoint(workspace.id) || default_endpoint(workspace.id)
-    catalog = Catalogs.get_catalog(workspace.id) || default_catalog(workspace.id)
+    catalog = ensure_catalog(workspace)
     cta_rules = CTARules.list_cta_rules(workspace.id)
     connection = Meta.get_connection_or_new(workspace.id)
+    shared_line = Meta.get_shared_line(workspace.account_id)
 
     phone_number = Conversations.playground_phone_number(workspace.id)
     conversation = Conversations.get_conversation(workspace.id, phone_number, :playground)
     messages = if conversation, do: Conversations.list_messages(conversation.id), else: []
+
+    meta_configured =
+      if workspace.shared_line_id do
+        shared_line && shared_line.status == "active"
+      else
+        connection.status == "active"
+      end
 
     socket
     |> assign(:workspace, workspace)
@@ -1975,13 +2192,16 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
     |> assign(:catalog, catalog)
     |> assign(:cta_rules, sort_rules(cta_rules))
     |> assign(:connection, connection)
+    |> assign(:shared_line, shared_line)
+    |> assign(:shop_code, workspace.shop_code || workspace.slug)
+    |> assign(:wa_me_url, Meta.shop_wa_me_url(shared_line, workspace))
     |> assign(:selected_item, nil)
     |> assign(:selected_field, nil)
     |> assign(:item_values, %{})
     |> assign(:test_error, nil)
     |> assign(:data_ingestion_configured, data_ingestion_configured?(endpoint, catalog))
     |> assign(:cta_rules_configured, cta_rules != [])
-    |> assign(:meta_configured, connection.status == "active")
+    |> assign(:meta_configured, meta_configured)
     |> assign(:conversation, conversation)
     |> assign(:phone_number, phone_number)
     |> assign(:message_ids, message_ids(messages))
@@ -2351,52 +2571,426 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
   defp form_name(:item_form), do: :item
   defp form_name(:meta_form), do: :connection
 
-  defp to_step("business"), do: :business
-  defp to_step("products"), do: :products
-  defp to_step("cta"), do: :cta
-  defp to_step("meta"), do: :meta
-  defp to_step(_), do: :business
-
-  defp step_index(step), do: Enum.find_index(@steps, &(&1 == step)) + 1
-
-  defp step_offset(step, offset) do
-    index = Enum.find_index(@steps, &(&1 == step)) + offset
-    Enum.at(@steps, max(0, min(index, length(@steps) - 1)))
-  end
-
-  defp step_caption(:business), do: "Describing your business"
-  defp step_caption(:products), do: "Configuring product data"
-  defp step_caption(:cta), do: "Configuring interaction CTAs"
-  defp step_caption(:meta), do: "Securing the live connection"
-
-  defp next_label(:business), do: "Next: Products"
-  defp next_label(:products), do: "Next: CTA Rules"
-  defp next_label(:cta), do: "Next: Meta Connection"
-  defp next_label(_), do: "Next"
+  defp business_unchanged?(%{source: %Ecto.Changeset{changes: changes}}), do: changes == %{}
+  defp business_unchanged?(_form), do: true
 
   defp custom_fields(nil), do: []
 
   defp custom_fields(catalog) do
-    Enum.reject(catalog.fields || [], fn field -> field.key in Catalogs.canonical_item_keys() end)
+    hidden = Catalogs.canonical_item_keys() ++ Catalogs.reserved_item_keys()
+    Enum.reject(catalog.fields || [], fn field -> field.key in hidden end)
   end
 
-  defp consume_item_image_upload(socket, catalog_id) do
-    consume_uploaded_entries(socket, :item_image, fn %{path: path}, entry ->
-      extension = Path.extname(entry.client_name || "")
-      filename = "#{System.unique_integer([:positive])}#{extension}"
-      relative_path = Path.join(["uploads", "catalogs", to_string(catalog_id), filename])
-      destination = Path.join(Application.app_dir(:sokochat, "priv/static"), relative_path)
+  defp store_product_images(socket, catalog_id, existing) do
+    with {:ok, covers} <- consume_images(socket, :cover, catalog_id),
+         {:ok, extras} <- consume_images(socket, :extras, catalog_id) do
+      cover =
+        case covers do
+          [url | _] -> url
+          [] -> existing && existing.image_url
+        end
 
-      File.mkdir_p!(Path.dirname(destination))
-      File.cp!(path, destination)
-      {:ok, "/" <> relative_path}
+      extra_urls =
+        case extras do
+          [] -> extra_images(existing)
+          urls -> urls
+        end
+
+      if is_binary(cover) and cover != "" do
+        {:ok, socket, cover, extra_urls}
+      else
+        {:error, socket, "Add a cover image."}
+      end
+    else
+      {:error, message} -> {:error, socket, message}
+    end
+  end
+
+  defp consume_images(socket, name, catalog_id) do
+    results =
+      consume_uploaded_entries(socket, name, fn %{path: path}, entry ->
+        extension = Path.extname(entry.client_name || "") |> String.downcase()
+        key = "catalogs/#{catalog_id}/#{System.unique_integer([:positive])}#{extension}"
+
+        case Sokochat.Storage.Images.put_file(path, key, entry.client_type) do
+          {:ok, url} -> {:ok, url}
+          {:error, reason} -> {:postpone, {:error, image_error(reason)}}
+        end
+      end)
+
+    case Enum.find(results, &match?({:error, _}, &1)) do
+      {:error, message} -> {:error, message}
+      nil -> {:ok, results}
+    end
+  rescue
+    ArgumentError ->
+      {:error, "Wait for the image upload to finish, then save again."}
+  end
+
+  defp image_error(reason) when is_binary(reason), do: reason
+
+  defp allow_variant_uploads(socket) do
+    Enum.reduce(0..(@variant_slots - 1), socket, fn index, socket ->
+      allow_upload(socket, :"variant_#{index}",
+        accept: ~w(.jpg .jpeg .png .webp),
+        max_entries: 8,
+        auto_upload: true,
+        max_file_size: 8_000_000
+      )
     end)
-    |> List.first()
+  end
+
+  defp keep_latest_variant_uploads(socket) do
+    Enum.reduce(0..(@variant_slots - 1), socket, fn index, socket ->
+      name = :"variant_#{index}"
+
+      case socket.assigns.uploads[name].entries do
+        entries when length(entries) > 1 ->
+          entries
+          |> Enum.drop(-1)
+          |> Enum.reduce(socket, fn entry, socket -> cancel_upload(socket, name, entry.ref) end)
+
+        _ ->
+          socket
+      end
+    end)
+  end
+
+  defp cancel_variant_upload(socket, %{"upload" => upload}) do
+    name = String.to_existing_atom(variant_upload_name(upload))
+
+    Enum.reduce(socket.assigns.uploads[name].entries, socket, fn entry, socket ->
+      cancel_upload(socket, name, entry.ref)
+    end)
+  end
+
+  defp cancel_variant_upload(socket, _slot), do: socket
+
+  defp variant_upload_name(name) do
+    name = to_string(name || "")
+    allowed = Enum.map(0..(@variant_slots - 1), &"variant_#{&1}")
+    if name in allowed, do: name, else: "variant_0"
+  end
+
+  defp attach_variant_images(socket, catalog_id, slots) do
+    Enum.reduce_while(slots, {:ok, socket, []}, fn slot, {:ok, socket, acc} ->
+      label = String.trim(slot["label"] || "")
+      price = parse_price(slot["price"])
+
+      if label == "" or is_nil(price) do
+        {:cont, {:ok, socket, acc}}
+      else
+        case variant_image(socket, catalog_id, slot) do
+          {:ok, socket, url} ->
+            variant = %{"label" => label, "price" => price}
+            variant = if url, do: Map.put(variant, "image_url", url), else: variant
+            {:cont, {:ok, socket, acc ++ [variant]}}
+
+          {:error, socket, message} ->
+            {:halt, {:error, socket, message}}
+        end
+      end
+    end)
+  end
+
+  defp variant_image(socket, catalog_id, slot) do
+    name = String.to_existing_atom(variant_upload_name(slot["upload"]))
+
+    case consume_images(socket, name, catalog_id) do
+      {:ok, [url | _]} ->
+        {:ok, socket, url}
+
+      {:ok, []} ->
+        url = if slot["clear_image"] == "true", do: nil, else: blank_to_nil(slot["image_url"])
+        {:ok, socket, url}
+
+      {:error, message} ->
+        {:error, socket, message}
+    end
+  end
+
+  defp empty_variant_slots, do: [blank_variant([])]
+
+  defp blank_variant(existing) do
+    used = MapSet.new(Enum.map(existing, & &1["upload"]))
+
+    upload =
+      Enum.find_value(0..(@variant_slots - 1), "variant_0", fn index ->
+        name = "variant_#{index}"
+        if name in used, do: nil, else: name
+      end)
+
+    %{"label" => "", "price" => "", "image_url" => "", "upload" => upload, "clear_image" => ""}
+  end
+
+  defp product_can_save?(assigns) do
+    product_basics?(assigns.item_form[:title].value, assigns.variant_drafts) and
+      cover_ready?(assigns) and
+      category_ready?(assigns) and
+      required_fields_filled?(assigns.custom_fields, assigns.item_values)
+  end
+
+  defp category_ready?(assigns) do
+    name = Catalogs.normalize_category_name(assigns.category_draft)
+    name != nil and name in category_options(assigns.catalog, assigns.category_draft)
+  end
+
+  defp category_options(catalog, draft) do
+    names = Catalogs.shop_categories(catalog)
+
+    cond do
+      draft in [nil, ""] -> names
+      draft in names -> names
+      true -> names ++ [draft]
+    end
+  end
+
+  defp product_basics?(title, drafts) when is_binary(title) do
+    String.trim(title) != "" and Enum.any?(drafts, &complete_variant?/1)
+  end
+
+  defp product_basics?(_title, _drafts), do: false
+
+  defp complete_variant?(%{"label" => label, "price" => price}) do
+    String.trim(to_string(label || "")) != "" and is_number(parse_price(price))
+  end
+
+  defp complete_variant?(_slot), do: false
+
+  defp cover_ready?(assigns) do
+    existing =
+      case assigns.selected_item do
+        %{image_url: url} when is_binary(url) and url != "" -> true
+        _ -> false
+      end
+
+    existing or assigns.uploads.cover.entries != []
+  end
+
+  defp required_fields_filled?(fields, values) do
+    Enum.all?(fields || [], fn field ->
+      not field.required or custom_filled?(field, values || %{})
+    end)
+  end
+
+  defp custom_filled?(%{field_type: "boolean"} = field, values) do
+    truthy?(Map.get(values, field.key))
+  end
+
+  defp custom_filled?(field, values) do
+    values |> Map.get(field.key) |> to_string() |> String.trim() != ""
+  end
+
+  defp slots_from_item(item) do
+    existing =
+      item
+      |> variants_of()
+      |> Enum.with_index()
+      |> Enum.map(fn {variant, index} ->
+        %{
+          "label" => variant["label"] || "",
+          "price" => format_kes(variant["price"]),
+          "image_url" => variant["image_url"] || "",
+          "upload" => "variant_#{index}",
+          "clear_image" => ""
+        }
+      end)
+      |> Enum.take(@variant_slots)
+
+    if existing == [], do: empty_variant_slots(), else: existing
+  end
+
+  defp drafts_from(nil), do: empty_variant_slots()
+
+  defp drafts_from(variants) when is_map(variants) do
+    parsed =
+      variants
+      |> Enum.sort_by(fn {key, _} ->
+        case Integer.parse(to_string(key)) do
+          {number, _} -> number
+          :error -> 0
+        end
+      end)
+      |> Enum.with_index()
+      |> Enum.map(fn {{_key, row}, index} ->
+        %{
+          "label" => row["label"] || "",
+          "price" => row["price"] || "",
+          "image_url" => row["image_url"] || "",
+          "upload" => variant_upload_name(row["upload"] || "variant_#{index}"),
+          "clear_image" => row["clear_image"] || ""
+        }
+      end)
+      |> Enum.take(@variant_slots)
+
+    if parsed == [], do: empty_variant_slots(), else: parsed
+  end
+
+  attr :slot, :map, required: true
+  attr :index, :integer, required: true
+  attr :uploads, :map, required: true
+  attr :only, :boolean, required: true
+
+  defp variant_row(assigns) do
+    upload = assigns.uploads[String.to_existing_atom(assigns.slot["upload"])]
+    entry = upload && List.last(upload.entries)
+    has_photo = entry || (assigns.slot["image_url"] || "") != ""
+
+    assigns = assign(assigns, upload: upload, entry: entry, has_photo: has_photo)
+
+    ~H"""
+    <div class="flex items-end gap-2">
+      <input type="hidden" name={"item[variants][#{@index}][slot]"} value={@index} />
+      <input type="hidden" name={"item[variants][#{@index}][upload]"} value={@slot["upload"]} />
+      <input type="hidden" name={"item[variants][#{@index}][image_url]"} value={@slot["image_url"]} />
+      <input
+        :if={@slot["clear_image"] == "true"}
+        type="hidden"
+        name={"item[variants][#{@index}][clear_image]"}
+        value="true"
+      />
+      <div class="soko-variant-photo">
+        <label aria-label={"Photo for variant #{@index + 1}"}>
+          <.live_img_preview :if={@entry} entry={@entry} />
+          <img :if={!@entry && @slot["image_url"] != ""} src={@slot["image_url"]} alt="" />
+          <.icon :if={!@has_photo} name="image" class="h-4 w-4" />
+          <.live_file_input upload={@upload} />
+        </label>
+        <button
+          :if={@has_photo}
+          type="button"
+          class="soko-variant-photo-clear"
+          phx-click="clear_variant_photo"
+          phx-value-index={@index}
+          aria-label="Remove variant photo"
+        >
+          <.icon name="x" class="h-3 w-3" />
+        </button>
+      </div>
+      <.input
+        type="text"
+        id={"variant-#{@index}-label"}
+        name={"item[variants][#{@index}][label]"}
+        value={@slot["label"]}
+        label="Name"
+        placeholder="EU 42"
+        aria-required="true"
+        class="min-w-0 flex-1"
+      />
+      <.input
+        type="number"
+        id={"variant-#{@index}-price"}
+        name={"item[variants][#{@index}][price]"}
+        value={@slot["price"]}
+        label="KES"
+        min="0"
+        step="1"
+        inputmode="numeric"
+        aria-required="true"
+        class="w-32 flex-none"
+      />
+      <.icon_button
+        icon="x"
+        class="mb-[3px]"
+        phx-click="remove_variant"
+        phx-value-index={@index}
+        disabled={@only}
+        aria-label="Remove variant"
+      />
+    </div>
+    """
+  end
+
+  defp parse_price(value) when is_integer(value), do: value * 1.0
+  defp parse_price(value) when is_float(value), do: value
+
+  defp parse_price(value) when is_binary(value) do
+    case Float.parse(String.trim(value)) do
+      {number, _} when number >= 0 -> number
+      _ -> nil
+    end
+  end
+
+  defp parse_price(_value), do: nil
+
+  defp variant_floor(variants) do
+    variants |> Enum.map(& &1["price"]) |> Enum.min()
+  end
+
+  defp variants_of(nil), do: []
+
+  defp variants_of(%{metadata: metadata}) when is_map(metadata) do
+    Map.get(metadata, "variants") || Map.get(metadata, :variants) || []
+  end
+
+  defp variants_of(_), do: []
+
+  defp extra_images(nil), do: []
+
+  defp extra_images(%{metadata: metadata}) when is_map(metadata) do
+    Map.get(metadata, "images") || Map.get(metadata, :images) || []
+  end
+
+  defp extra_images(_), do: []
+
+  defp category_of(%{metadata: metadata}) when is_map(metadata) do
+    Map.get(metadata, "category") || Map.get(metadata, :category) || ""
+  end
+
+  defp category_of(_), do: ""
+
+  defp format_kes(nil), do: ""
+  defp format_kes(price) when is_integer(price), do: Integer.to_string(price)
+
+  defp format_kes(price) when is_float(price) do
+    if price == trunc(price) * 1.0 do
+      Integer.to_string(trunc(price))
+    else
+      :erlang.float_to_binary(price, decimals: 2)
+    end
+  end
+
+  defp format_kes(price) when is_binary(price), do: price
+
+  defp blank_to_nil(value) when value in [nil, ""], do: nil
+  defp blank_to_nil(value) when is_binary(value), do: String.trim(value)
+  defp blank_to_nil(value), do: value
+
+  defp ensure_catalog(workspace) do
+    case Catalogs.get_catalog(workspace.id) do
+      %Catalog{} = catalog ->
+        catalog
+
+      nil ->
+        {:ok, _catalog} =
+          Catalogs.upsert_catalog(workspace.id, %{
+            "name" => "Products",
+            "entity_label" => "product",
+            "context_notes" =>
+              "Quote only the KES prices stored on each variant. Never invent a price."
+          })
+
+        Catalogs.get_catalog(workspace.id)
+    end
   end
 
   defp clear_item_uploads(socket) do
-    {socket, _uploads} = Phoenix.LiveView.Upload.maybe_cancel_uploads(socket)
-    socket
+    names = [:cover, :extras] ++ Enum.map(0..(@variant_slots - 1), &:"variant_#{&1}")
+    Enum.reduce(names, socket, &clear_upload/2)
+  end
+
+  defp clear_upload(name, socket) do
+    entries = socket.assigns.uploads[name].entries
+
+    Enum.reduce(entries, socket, fn entry, socket ->
+      try do
+        cancel_upload(socket, name, entry.ref)
+      catch
+        :exit, _ ->
+          conf = socket.assigns.uploads[name]
+          Phoenix.LiveView.Upload.drop_upload_entries(socket, conf, [entry.ref])
+      end
+    end)
   end
 
   defp sort_rules(rules) do
@@ -2427,9 +3021,36 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
       name: "Product catalog",
       entity_label: "item",
       context_notes: "",
+      categories: [],
       fields: [],
       items: []
     }
+  end
+
+  defp add_shop_category(socket, name) do
+    catalog = socket.assigns.catalog
+    taken = Catalogs.shop_categories(catalog)
+
+    case Catalogs.normalize_category_name(name) do
+      nil ->
+        {:noreply, put_flash(socket, :error, "Enter a category name.")}
+
+      name ->
+        if Enum.any?(taken, &(String.downcase(&1) == String.downcase(name))) do
+          {:noreply, assign(socket, :category_query, "")}
+        else
+          case Catalogs.add_category(catalog, name) do
+            {:ok, _catalog} ->
+              {:noreply,
+               socket
+               |> assign(:category_query, "")
+               |> reload_products_state(clear_selected_item: false)}
+
+            {:error, _changeset} ->
+              {:noreply, put_flash(socket, :error, "Could not add that category.")}
+          end
+        end
+    end
   end
 
   defp blank_field(catalog_id) do
@@ -2474,11 +3095,6 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   defp catalog_configured?(%{id: id}) when not is_nil(id), do: true
   defp catalog_configured?(_), do: false
-
-  defp endpoint_label(nil), do: "not configured"
-  defp endpoint_label(%{url: nil}), do: "not configured"
-  defp endpoint_label(%{url: url}), do: URI.parse(url).host || url
-  defp endpoint_label(_), do: "not configured"
 
   # --- cta presentation ---------------------------------------------------
 
@@ -2603,14 +3219,4 @@ defmodule SokochatWeb.WorkspacesLive.Setup do
 
   defp maybe_add_missing(items, _label, true), do: items
   defp maybe_add_missing(items, label, false), do: items ++ [label]
-
-  defp alert_classes(:warning),
-    do: "border-[#FFD9A0] border-l-[#C77700] bg-[#FFF8ED] text-[#7A4A00]"
-
-  defp alert_classes(:info), do: "border-[#BFD7FF] border-l-[#2F6FED] bg-[#F4F8FF] text-[#23448E]"
-  defp alert_classes(:success), do: "border-[#B7EBCF] border-l-primary bg-[#E8FFF3] text-primary"
-
-  defp alert_icon(:warning), do: "hero-exclamation-triangle-mini"
-  defp alert_icon(:info), do: "hero-information-circle-mini"
-  defp alert_icon(:success), do: "hero-check-circle-mini"
 end

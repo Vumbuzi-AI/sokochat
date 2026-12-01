@@ -2,6 +2,7 @@ defmodule SokochatWeb.PlaygroundLive do
   use SokochatWeb, :live_view
 
   import SokochatWeb.PlaygroundChat
+  import SokochatWeb.WorkspaceShell
 
   alias Sokochat.Conversations
   alias Sokochat.Conversations.Dispatcher
@@ -14,6 +15,7 @@ defmodule SokochatWeb.PlaygroundLive do
     {:ok,
      socket
      |> assign(:page_title, "Playground")
+     |> assign(:workspaces, Workspaces.list_workspaces(socket.assigns.current_user.id))
      |> assign(:workspace, nil)
      |> assign(:endpoint, nil)
      |> assign(:conversation, nil)
@@ -24,7 +26,7 @@ defmodule SokochatWeb.PlaygroundLive do
      |> assign(:assistant_pending, false)
      |> assign(:active_dispatch_ref, nil)
      |> assign_message_form("")
-     |> stream(:messages, [])}
+     |> stream(:messages, []), layout: false}
   end
 
   @impl true
@@ -61,8 +63,8 @@ defmodule SokochatWeb.PlaygroundLive do
     dispatch_message(socket, message)
   end
 
-  def handle_event("send_interactive_message", %{"message" => message}, socket) do
-    dispatch_message(socket, message)
+  def handle_event("send_interactive_message", %{"message" => message} = params, socket) do
+    dispatch_message(socket, message, params["reply-id"])
   end
 
   def handle_event("clear_chat", _params, socket) do
@@ -137,6 +139,12 @@ defmodule SokochatWeb.PlaygroundLive do
     end
   end
 
+  def handle_info({:ai_turn_failed, workspace_id, reason}, socket) do
+    if socket.assigns.workspace && socket.assigns.workspace.id == workspace_id,
+      do: {:noreply, put_flash(socket, :error, reason)},
+      else: {:noreply, socket}
+  end
+
   def handle_info({:conversation_cleared, workspace_id}, socket) do
     if socket.assigns.workspace && socket.assigns.workspace.id == workspace_id do
       {:noreply,
@@ -160,155 +168,181 @@ defmodule SokochatWeb.PlaygroundLive do
     end
   end
 
+  @try_prompts [
+    "What do you have in stock?",
+    "How much is delivery to Westlands?",
+    "Can I pay with M-Pesa?"
+  ]
+
   @impl true
   def render(assigns) do
+    assigns = assign(assigns, :try_prompts, @try_prompts)
+
     ~H"""
-    <section :if={@workspace} class="mx-auto max-w-6xl space-y-5">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <nav class="flex items-center gap-1.5 text-[13px] text-n500">
-            <.link navigate={~p"/workspaces"} class="transition hover:text-n400">
-              Workspaces
-            </.link>
-            <span>/</span>
-            <.link navigate={~p"/workspaces/#{@workspace.id}"} class="transition hover:text-n400">
-              {@workspace.name}
-            </.link>
-            <span>/</span>
-            <span class="text-n400">Playground</span>
-          </nav>
-          <h1 class="mt-1 text-[22px] font-bold tracking-tight text-n900">Playground</h1>
-        </div>
-        <.link
-          navigate={~p"/workspaces/#{@workspace.id}"}
-          class="inline-flex h-9 items-center rounded-full border border-n300 bg-n50 px-4 text-sm font-medium text-n900 transition hover:bg-n200"
-        >
-          Back to dashboard
-        </.link>
-      </div>
+    <.shell
+      :if={@workspace}
+      workspace={@workspace}
+      workspaces={@workspaces}
+      current_user={@current_user}
+      tab={:playground}
+      title="Playground"
+      subtitle="Test replies"
+      flush
+      flash={@flash}
+      inbox_counts={@inbox_counts}
+    >
+      <:actions>
+        <.button type="button" tone="secondary" size="sm" phx-click="clear_chat">
+          <.icon name="trash" /> Clear chat
+        </.button>
+      </:actions>
+      <div class="soko-playground">
+        <div class="wa-stage">
+          <div class="wa-phone">
+            <div class="phone-screen">
+              <div class="ios-status">
+                <span class="ios-time">9:41</span>
+                <span class="ios-indicators">
+                  <svg class="ios-cellular" viewBox="0 0 20 14" fill="currentColor" aria-hidden="true">
+                    <rect x="0" y="9" width="3" height="5" rx=".6" /><rect
+                      x="5"
+                      y="6"
+                      width="3"
+                      height="8"
+                      rx=".6"
+                    /><rect x="10" y="3" width="3" height="11" rx=".6" /><rect
+                      x="15"
+                      width="3"
+                      height="14"
+                      rx=".6"
+                    />
+                  </svg>
+                  <svg class="ios-wifi" viewBox="0 0 20 15" fill="currentColor" aria-hidden="true">
+                    <path d="M0 4a16 16 0 0 1 20 0l-2.4 2.5a12.5 12.5 0 0 0-15.2 0Zm4.1 4.2a9 9 0 0 1 11.8 0l-2.4 2.5a5.5 5.5 0 0 0-7 0Zm3.5 3.6a3.5 3.5 0 0 1 4.8 0L10 15Z" />
+                  </svg>
+                  <svg class="ios-battery" viewBox="0 0 30 14" aria-hidden="true">
+                    <rect
+                      x=".5"
+                      y="1"
+                      width="25"
+                      height="12"
+                      rx="3"
+                      fill="none"
+                      stroke="currentColor"
+                      opacity=".4"
+                    /><rect x="2.5" y="3" width="21" height="8" rx="1.5" fill="currentColor" /><path
+                      d="M27 4v6c2 0 2-6 0-6"
+                      fill="currentColor"
+                      opacity=".4"
+                    />
+                  </svg>
+                </span>
+              </div>
 
-      <div class="flex h-[calc(100vh-180px)] flex-col overflow-hidden rounded-2xl border border-n300 bg-white shadow-[0_8px_24px_rgba(0,0,0,0.05)]">
-        <div class="flex items-center gap-3 rounded-t-2xl bg-gradient-to-br from-primary to-primary px-5 py-3.5">
-          <div class="relative">
-            <span class="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[15px] font-semibold text-primary">
-              {String.upcase(String.first(@workspace.name))}
-            </span>
-            <span class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-primary bg-primary-light">
-            </span>
-          </div>
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-[15px] font-semibold text-white">{@workspace.name}</p>
-            <p class="truncate text-xs text-white/60">Connected to: {endpoint_label(@endpoint)}</p>
-          </div>
-          <button
-            type="button"
-            phx-click="clear_chat"
-            aria-label="Clear chat"
-            title="Clear chat"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-full text-white/60 transition hover:bg-white/10 hover:text-white"
-          >
-            <.icon name="hero-trash-mini" class="h-4 w-4" />
-          </button>
-        </div>
+              <div
+                id="playground-scroll-region"
+                phx-hook="PlaygroundScroll"
+                data-message-count={MapSet.size(@message_ids)}
+                data-pending={to_string(not is_nil(@pending_user_message) or @assistant_pending)}
+                class="wa-chat"
+              >
+                <span class="wa-date">Today</span>
+                <div id="playground-messages" phx-update="stream" class="wa-messages">
+                  <div :for={{dom_id, message} <- @streams.messages} id={dom_id}>
+                    <.message_bubble message={message} assistant_pending={@assistant_pending} />
+                  </div>
+                </div>
 
-        <div
-          id="playground-scroll-region"
-          phx-hook="PlaygroundScroll"
-          data-message-count={MapSet.size(@message_ids)}
-          data-pending={to_string(not is_nil(@pending_user_message) or @assistant_pending)}
-          class="flex-1 overflow-y-auto px-4 py-4"
-          style="background-color: #ECE5DD; background-image: radial-gradient(circle, rgba(0,0,0,0.04) 1px, transparent 1px); background-size: 20px 20px;"
-        >
-          <div
-            :if={
-              MapSet.size(@message_ids) == 0 and is_nil(@pending_user_message) and
-                not @assistant_pending
-            }
-            id="playground-empty"
-            class="flex h-full flex-col items-center justify-center text-center"
-          >
-            <.icon name="hero-chat-bubble-left-right" class="h-12 w-12 text-n500/40" />
-            <p class="mt-3 text-sm text-n400">Send a message to test your bot</p>
-            <p class="mt-1 text-[13px] text-n500">
-              Responses mirror the live WhatsApp experience.
-            </p>
-          </div>
+                <div :if={@pending_user_message} class="wa-turn wa-turn-out wa-pending">
+                  <div class="wa-bubble wa-outgoing">
+                    <span class="wa-copy">{@pending_user_message.content}</span>
+                    <span class="wa-meta">
+                      {message_time(@pending_user_message.inserted_at)}
+                      <.wa_glyph name="read" />
+                    </span>
+                  </div>
+                </div>
 
-          <div id="playground-messages" phx-update="stream" class="space-y-2.5">
-            <div :for={{dom_id, message} <- @streams.messages} id={dom_id}>
-              <.message_bubble message={message} assistant_pending={@assistant_pending} />
-            </div>
-          </div>
-
-          <div :if={@pending_user_message} class="mt-2.5">
-            <div class="flex justify-end">
-              <div class="max-w-[72%] space-y-1">
-                <div class="rounded-[12px_12px_0_12px] bg-primary-light px-3.5 py-2.5 text-[15px] text-n900 opacity-80">
-                  <p class="whitespace-pre-wrap break-words leading-6">
-                    {@pending_user_message.content}
-                  </p>
-                  <div class="mt-1 flex items-center justify-end gap-2 text-[11px] text-n500">
-                    <span>Sending...</span>
+                <div :if={@assistant_pending} class="wa-turn">
+                  <div class="wa-bubble wa-incoming" aria-label="Typing">
+                    <span class="wa-dots" aria-hidden="true">
+                      <span></span><span></span><span></span>
+                    </span>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
 
-          <div :if={@assistant_pending} class="mt-2.5 flex justify-start animate-bubble-in">
-            <div class="max-w-[78%] rounded-[12px_12px_12px_0] bg-white px-3.5 py-3 text-n900 shadow-[0_1px_2px_rgba(0,0,0,0.08)]">
-              <div class="flex items-center gap-2 text-sm text-n400">
-                <span class="flex items-center gap-1" aria-hidden="true">
-                  <span class="h-2 w-2 rounded-full bg-primary animate-pulse-dot"></span>
-                  <span class="h-2 w-2 rounded-full bg-primary animate-pulse-dot"></span>
-                  <span class="h-2 w-2 rounded-full bg-primary animate-pulse-dot"></span>
-                </span>
-                <span>Bot is typing...</span>
+              <div class="wa-bottom-chrome">
+                <.form
+                  for={@message_form}
+                  as={:playground}
+                  phx-submit="send_message"
+                  class="wa-compose"
+                >
+                  <label class="compose-field">
+                    <input
+                      type="text"
+                      name={@message_form[:message].name}
+                      id={@message_form[:message].id}
+                      value={@message_form[:message].value}
+                      autocomplete="off"
+                      aria-label="Message"
+                      disabled={@assistant_pending}
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    aria-label="Send message"
+                    disabled={@assistant_pending}
+                    class="wa-send"
+                  >
+                    <.wa_glyph name="microphone" />
+                  </button>
+                </.form>
+                <div class="ios-bottom-safe">
+                  <div class="home-indicator"></div>
+                </div>
               </div>
             </div>
+            <img
+              class="wa-bezel"
+              src={~p"/images/iphone-15.png"}
+              alt=""
+              aria-hidden="true"
+              width="548"
+              height="1120"
+            />
           </div>
         </div>
-
-        <div class="flex items-center gap-2.5 rounded-b-2xl border-t border-n300 bg-[#F0F2F5] px-4 py-2.5">
-          <.form
-            for={@message_form}
-            as={:playground}
-            phx-submit="send_message"
-            class="flex flex-1 items-center gap-2.5"
-          >
-            <input
-              type="text"
-              name={@message_form[:message].name}
-              id={@message_form[:message].id}
-              value={@message_form[:message].value}
-              placeholder="Type a message..."
-              autocomplete="off"
-              disabled={@assistant_pending}
-              class="flex-1 rounded-full border border-n300 bg-white px-4 py-2.5 text-[15px] text-n900 outline-none transition focus:border-primary focus:ring-[3px] focus:ring-primary/10"
-            />
+        <aside class="soko-playground-rail">
+          <.banner>Test chat. Messages here don't reach buyers.</.banner>
+          <div class="flex flex-col gap-1">
+            <p class="text-sm font-medium">Ask like a buyer</p>
+            <p class="text-sm text-soko-ink-2">
+              Sokochat replies from your products and prices, the same way it does on your WhatsApp number.
+            </p>
+          </div>
+          <div class="flex flex-col gap-2 border-t border-soko-divider pt-4">
+            <p class="soko-mono text-soko-ink-3">Try</p>
             <button
-              type="submit"
-              aria-label="Send message"
+              :for={prompt <- @try_prompts}
+              type="button"
+              phx-click="send_interactive_message"
+              phx-value-message={prompt}
               disabled={@assistant_pending}
-              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-primary text-white transition hover:bg-primary active:scale-95"
+              class="flex h-10 items-center justify-between gap-3 rounded-[10px] border border-soko-line bg-soko-white px-3 text-left text-sm hover:border-soko-ink-3 disabled:opacity-50"
             >
-              <svg
-                viewBox="0 0 24 24"
-                class="h-[18px] w-[18px]"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
-              </svg>
+              <span class="truncate">{prompt}</span>
+              <.icon name="arrow-right" class="h-4 w-4 flex-none text-soko-ink-2" />
             </button>
-          </.form>
-        </div>
+          </div>
+        </aside>
       </div>
-    </section>
+    </.shell>
     """
   end
 
-  defp dispatch_message(socket, message) do
+  defp dispatch_message(socket, message, reply_id \\ nil) do
     trimmed_message = String.trim(message || "")
 
     cond do
@@ -334,7 +368,7 @@ defmodule SokochatWeb.PlaygroundLive do
              |> assign(:pending_user_message, pending_message)
              |> assign_message_form("")
              |> start_async({:dispatch_message, dispatch_ref}, fn ->
-               run_dispatch(workspace_id, phone_number, trimmed_message)
+               run_dispatch(workspace_id, phone_number, trimmed_message, reply_id)
              end)}
 
           {:error, reason} ->
@@ -376,11 +410,20 @@ defmodule SokochatWeb.PlaygroundLive do
     end
   end
 
-  defp run_dispatch(workspace_id, phone_number, message) do
-    with {:ok, prepared} <- Dispatcher.prepare_dispatch(workspace_id),
-         {:ok, _assistant_message} <-
-           Dispatcher.dispatch_prepared(prepared, phone_number, message, :playground) do
-      {:ok, %{prepared: prepared}}
+  defp run_dispatch(workspace_id, phone_number, message, reply_id) do
+    with {:ok, prepared} <- Dispatcher.prepare_dispatch(workspace_id) do
+      {message, opts} =
+        Sokochat.Marketplace.Chat.prepare_preview(
+          prepared.workspace,
+          phone_number,
+          message,
+          reply_id
+        )
+
+      with {:ok, _assistant_message} <-
+             Dispatcher.dispatch_prepared(prepared, phone_number, message, :playground, opts) do
+        {:ok, %{prepared: prepared}}
+      end
     end
   end
 
@@ -422,13 +465,6 @@ defmodule SokochatWeb.PlaygroundLive do
     messages
     |> Enum.map(& &1.id)
     |> MapSet.new()
-  end
-
-  defp endpoint_label(nil), do: "not configured"
-  defp endpoint_label(%{url: nil}), do: "not configured"
-
-  defp endpoint_label(%{url: url}) do
-    URI.parse(url).host || url
   end
 
   defp format_error(%Ecto.Changeset{}),
