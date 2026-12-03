@@ -111,9 +111,13 @@ defmodule SokochatWeb.WorkspacesLive.Inbox do
             class={["soko-inbox-row", order.id == @selected_id && "is-selected"]}
             aria-pressed={order.id == @selected_id}
           >
-            <.avatar seed={order.id} />
-            <.buyer_phone number={order.phone_number} />
-            <small>{order.product["title"]} · 1 item</small>
+            <.avatar seed={order.id} size="sm" />
+            <span class="soko-inbox-row-copy">
+              <span class="soko-inbox-row-phone" dir="ltr">
+                {PhoneNumber.format(order.phone_number)}
+              </span>
+              <small>{order.product["title"]} · 1 item</small>
+            </span>
             <.badge tone={if(order.status == "requested", do: "waiting", else: "neutral")}>
               {if(order.status == "requested", do: "New request", else: "Contacted")}
             </.badge>

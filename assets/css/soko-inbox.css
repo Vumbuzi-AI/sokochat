@@ -1,9 +1,13 @@
 .soko-inbox { display:grid;grid-template-columns:340px minmax(0,1fr);min-height:calc(100dvh - 64px); }
 .soko-inbox-list { padding:16px;border-inline-end:1px solid var(--color-soko-divider); }
 .soko-inbox-list h2 { font:500 16px var(--font-sans);margin-block-end:16px; }
-.soko-inbox-row { display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:100%;padding:16px;margin-block-end:8px;border-radius:10px;text-align:start; }
+.soko-inbox-row { display:flex;flex-direction:row;align-items:center;gap:12px;width:100%;padding:8px 12px;margin-block-end:4px;border-radius:10px;text-align:start; }
 .soko-inbox-row:hover { background:var(--color-soko-hover); }
 .soko-inbox-row.is-selected { background:var(--color-soko-white); }
+.soko-inbox-row-copy { display:flex;flex-direction:column;gap:2px;flex:1;min-width:0; }
+.soko-inbox-row-phone { font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.soko-inbox-row small { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.soko-inbox-row .soko-badge { flex:none; }
 .soko-inbox-row small,.soko-inbox-detail small,.soko-inbox-source,.soko-inbox-privacy { color:var(--color-soko-ink-2);font-size:12px; }
 .soko-inbox-detail { padding:24px;min-width:0; }
 .soko-inbox-detail h2 { font-family:var(--font-display);font-weight:var(--font-weight-display);font-size:24px; }
