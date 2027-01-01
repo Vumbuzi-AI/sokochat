@@ -2,6 +2,8 @@ defmodule Sokochat.Release do
   @moduledoc "Database migration entrypoint for the packaged release."
   @app :sokochat
 
+  require Logger
+
   def migrate do
     Application.ensure_all_started(:ssl)
     Application.ensure_loaded(@app)
@@ -62,6 +64,7 @@ defmodule Sokochat.Release do
         %{marketplace_workspace_id: platform.id, enrolled_shops: length(shops), line_id: line.id}
       end)
 
-    IO.inspect(result, label: "Marketplace setup")
+    Logger.info("Marketplace setup: #{inspect(result)}")
+    result
   end
 end

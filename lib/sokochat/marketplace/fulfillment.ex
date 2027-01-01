@@ -34,9 +34,9 @@ defmodule Sokochat.Marketplace.Fulfillment do
   end
 
   def build_quote(shop, "merchant") do
-    if !configured?(shop),
-      do: {:ok, %{"method" => "merchant", "fee" => nil}},
-      else: {:error, :unavailable}
+    if configured?(shop),
+      do: {:error, :unavailable},
+      else: {:ok, %{"method" => "merchant", "fee" => nil}}
   end
 
   def build_quote(shop, rate_id) do
