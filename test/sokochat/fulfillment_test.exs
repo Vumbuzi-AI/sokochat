@@ -46,4 +46,17 @@ defmodule Sokochat.FulfillmentTest do
 
     refute DeliveryRate.changeset(%DeliveryRate{area: "CBD"}, %{"area" => ""}).valid?
   end
+
+  test "merchant fulfilment is available only when the shop has no configured method" do
+    assert {:ok, %{"method" => "merchant", "fee" => nil}} =
+             Fulfillment.build_quote(
+               %Workspace{pickup_enabled: false, delivery_enabled: false},
+               "merchant"
+             )
+
+    for {pickup, delivery} <- [{true, false}, {false, true}, {true, true}] do
+      shop = %Workspace{pickup_enabled: pickup, delivery_enabled: delivery}
+      assert {:error, :unavailable} = Fulfillment.build_quote(shop, "merchant")
+    end
+  end
 end
